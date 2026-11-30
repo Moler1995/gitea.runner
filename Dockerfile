@@ -42,7 +42,7 @@ ENTRYPOINT ["s6-svscan","/etc/s6"]
 ### DIND-ROOTLESS VARIANT
 #
 #
-FROM docker:29.10.0-dind-rootless AS dind-rootless
+FROM docker:29.10.1-dind-rootless AS dind-rootless
 
 ARG VERSION=dev
 
