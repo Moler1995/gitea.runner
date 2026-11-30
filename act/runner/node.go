@@ -64,6 +64,49 @@ func nodeBuildsFor(version string) []nodeBuild {
 	return builds
 }
 
+var nodeLatest struct {
+	sync.Mutex
+	version string
+	checked time.Time
+}
+
+// ResolveNodeVersion turns a runner.node_version into a Config.NodeVersion, looking "latest" up at most hourly.
+func ResolveNodeVersion(version string) string {
+	if version == "pinned" {
+		return ""
+	}
+	if version != "latest" {
+		return version
+	}
+	nodeLatest.Lock()
+	defer nodeLatest.Unlock()
+	if time.Since(nodeLatest.checked) > time.Hour {
+		nodeLatest.checked = time.Now()
+		if latest, err := latestNode(); err == nil {
+			nodeLatest.version = latest
+		} else {
+			logging.Warnf("looking up the latest Node.js failed: %v", err)
+		}
+	}
+	return nodeLatest.version
+}
+
+func latestNode() (string, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	major, _, _ := strings.Cut(nodeBuilds[0].version, ".")
+	sums, err := nodeSums(ctx, nodeDist()+"/latest-v"+major+".x/")
+	if err != nil {
+		return "", err
+	}
+	_, file, _ := strings.Cut(sums, "  node-v")
+	version, _, _ := strings.Cut(file, "-")
+	if version == "" || strings.Trim(version, "0123456789.") != "" {
+		return "", errors.New("SHASUMS256.txt names no release")
+	}
+	return version, nil
+}
+
 func (c *Config) nodeVolume() string {
 	return nodeVolumePrefix + cmp.Or(c.NodeVersion, nodeBuilds[0].version) // the other builds' releases join it under their own names
 }
@@ -79,19 +122,21 @@ var (
 	nodeSeeding   = make(chan struct{}, 1)
 )
 
-// PrefetchNode starts downloading the builds the runner's jobs need, so jobs find them cached.
+// PrefetchNode starts resolving a runner.node_version and downloading the builds the runner's jobs need, so jobs find them cached.
 func PrefetchNode(cacheDir, version string, host, docker, kubernetes bool) {
-	for _, build := range nodeBuildsFor(version) {
-		linux := build.goarch == runtime.GOARCH && strings.HasPrefix(build.name, "linux-")
-		if host && nodeFitsHost(build) || (docker || kubernetes) && linux {
-			go func() {
-				binary, err := downloadNode(context.Background(), filepath.Join(cacheDir, "node"), build)
-				if err == nil && kubernetes && linux {
-					_, _ = nodeArchive(binary, build.release())
-				}
-			}()
+	go func() {
+		for _, build := range nodeBuildsFor(ResolveNodeVersion(version)) {
+			linux := build.goarch == runtime.GOARCH && strings.HasPrefix(build.name, "linux-")
+			if host && nodeFitsHost(build) || (docker || kubernetes) && linux {
+				go func() {
+					binary, err := downloadNode(context.Background(), filepath.Join(cacheDir, "node"), build)
+					if err == nil && kubernetes && linux {
+						_, _ = nodeArchive(binary, build.release())
+					}
+				}()
+			}
 		}
-	}
+	}()
 }
 
 func (rc *RunContext) node(ctx context.Context) string {
@@ -256,8 +301,12 @@ func pruneNode(dir string) {
 	}
 }
 
+func nodeDist() string {
+	return strings.TrimSuffix(cmp.Or(os.Getenv("NODEJS_ORG_MIRROR"), "https://nodejs.org/dist"), "/")
+}
+
 func nodeBase(build nodeBuild) string {
-	return strings.TrimSuffix(cmp.Or(os.Getenv("NODEJS_ORG_MIRROR"), "https://nodejs.org/dist"), "/") + "/v" + build.version + "/"
+	return nodeDist() + "/v" + build.version + "/"
 }
 
 func nodeSource(build nodeBuild) (url, entry string) {
@@ -298,22 +347,27 @@ func nodeSum(ctx context.Context, build nodeBuild, url string) (string, error) {
 			}
 		}
 	} else {
-		body, err := nodeGet(ctx, nodeBase(build)+"SHASUMS256.txt")
+		sums, err := nodeSums(ctx, nodeBase(build))
 		if err != nil {
 			return "", err
 		}
-		defer body.Close()
-		sums, err := io.ReadAll(body)
-		if err != nil {
-			return "", err
-		}
-		for line := range strings.Lines(string(sums)) {
+		for line := range strings.Lines(sums) {
 			if sum, ok := strings.CutSuffix(strings.TrimSpace(line), "  "+strings.TrimPrefix(url, nodeBase(build))); ok {
 				return sum, nil
 			}
 		}
 	}
 	return "", fmt.Errorf("no SHA-256 is published for %s", path.Base(url))
+}
+
+func nodeSums(ctx context.Context, dir string) (string, error) {
+	body, err := nodeGet(ctx, dir+"SHASUMS256.txt")
+	if err != nil {
+		return "", err
+	}
+	defer body.Close()
+	sums, err := io.ReadAll(body)
+	return string(sums), err
 }
 
 func fetchNode(ctx context.Context, dir, binary string, build nodeBuild) error {

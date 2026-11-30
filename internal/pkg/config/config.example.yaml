@@ -125,8 +125,9 @@ runner:
   #patch_actions: true
   # Whether to download Node.js for JavaScript actions and hashFiles(). False uses the node on PATH.
   #node_download: true
-  # The Node.js version to download, instead of the runner's default.
-  #node_version: 24.21.0
+  # The Node.js version that runs actions, downloaded and cached. "pinned" for the one pinned by the runner release,
+  # "latest" for the newest release of the pinned major version, resolved at runtime, or an exact "major.minor.patch" version.
+  #node_version: pinned
   # The labels of a runner are used to determine which jobs the runner can run, and how to run them.
   # Like: "macos-arm64:host" or "ubuntu-latest:docker://docker.gitea.com/runner-images:ubuntu-latest"
   # Find more images provided by Gitea at https://gitea.com/gitea/runner-images .
