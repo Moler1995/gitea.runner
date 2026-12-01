@@ -185,13 +185,13 @@ func TestLoadDefault_ToolCacheMode(t *testing.T) {
 }
 
 func TestLoadDefault_NodeVersion(t *testing.T) {
-	path := write(t, "runner:\n  node_version: 24.21.0\n")
-	cfg, err := LoadDefault(path)
-	require.NoError(t, err)
-	assert.Equal(t, "24.21.0", cfg.Runner.NodeVersion)
+	for input, expected := range map[string]string{"": "pinned", "latest": "latest", "24.21.0": "24.21.0"} {
+		cfg, err := LoadDefault(write(t, "runner:\n  node_version: "+input+"\n"))
+		require.NoError(t, err)
+		assert.Equal(t, expected, cfg.Runner.NodeVersion)
+	}
 
-	require.NoError(t, os.WriteFile(path, []byte("runner:\n  node_version: \"24\"\n"), 0o600))
-	_, err = LoadDefault(path)
+	_, err := LoadDefault(write(t, "runner:\n  node_version: \"24\"\n"))
 	require.ErrorContains(t, err, "node_version")
 }
 

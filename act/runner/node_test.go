@@ -41,6 +41,21 @@ func TestNodeUsesPATHWhenDisabledOrUnsupported(t *testing.T) {
 	noLoader.AssertCalled(t, "GetContainerArchive", mock.Anything, mock.Anything)
 }
 
+func TestResolveNodeVersion(t *testing.T) {
+	major, _, _ := strings.Cut(nodeBuilds[0].version, ".")
+	mux := http.NewServeMux()
+	mux.HandleFunc("/latest-v"+major+".x/SHASUMS256.txt", func(response http.ResponseWriter, _request *http.Request) {
+		_, _ = io.WriteString(response, "abc  node-v"+major+".99.0-aix-ppc64.tar.gz\n")
+	})
+	server := httptest.NewServer(mux)
+	defer server.Close()
+	t.Setenv("NODEJS_ORG_MIRROR", server.URL)
+
+	assert.Empty(t, ResolveNodeVersion("pinned"))
+	assert.Equal(t, "24.1.2", ResolveNodeVersion("24.1.2"))
+	assert.Equal(t, major+".99.0", ResolveNodeVersion("latest"))
+}
+
 func TestDownloadNodeVerifiesChecksumPrunesAndArchivesOnlyTheBinary(t *testing.T) {
 	name := "node-v24.0.0-linux-x64"
 	var archive bytes.Buffer
