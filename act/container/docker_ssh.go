@@ -12,6 +12,7 @@ import (
 	"io"
 	"net"
 	"os/exec"
+	"runtime"
 	"strings"
 	"sync"
 	"syscall"
@@ -34,12 +35,14 @@ func sshArgs(daemonURL string) ([]string, error) {
 
 func dialCommand(name string, args ...string) (net.Conn, error) {
 	conn := &commandConn{cmd: exec.Command(name, args...)}
+	exited := make(chan struct{})
 	conn.cmd.SysProcAttr = sshSysProcAttr() // a session of its own like docker's, so a ProxyCommand never reads the runner's terminal: https://github.com/docker/cli/issues/1707
 	conn.cmd.Stderr = &conn.stderr
 	conn.cmd.WaitDelay = time.Second // a ProxyCommand child keeping stderr open would otherwise block Wait after ssh exits
 	conn.wait = sync.OnceValue(func() error {
+		defer close(exited)
 		if err := conn.cmd.Wait(); err != nil && !errors.Is(err, exec.ErrWaitDelay) {
-			return fmt.Errorf("%s: %w: %s", strings.Join(conn.cmd.Args, " "), err, strings.TrimSpace(conn.stderr.String()))
+			return fmt.Errorf("%s: %w: %s", strings.Join(conn.cmd.Args, " "), err, strings.TrimSpace(conn.stderr.buf.String()))
 		}
 		return nil
 	})
@@ -50,7 +53,25 @@ func dialCommand(name string, args ...string) (net.Conn, error) {
 	if conn.stdout, err = conn.cmd.StdoutPipe(); err != nil {
 		return nil, err
 	}
-	return conn, conn.cmd.Start()
+	if runtime.GOOS == "linux" {
+		started := make(chan error)
+		go func() {
+			runtime.LockOSThread() // until the command exits, as Linux sends its Pdeathsig when the starting thread ends
+			defer runtime.UnlockOSThread()
+			err := conn.cmd.Start()
+			started <- err
+			if err == nil {
+				<-exited
+			}
+		}()
+		err = <-started
+	} else {
+		err = conn.cmd.Start()
+	}
+	if err != nil {
+		return nil, err
+	}
+	return conn, nil
 }
 
 type commandConn struct {
@@ -101,11 +122,11 @@ func (c *commandConn) SetReadDeadline(_deadline time.Time) error { return nil }
 
 func (c *commandConn) SetWriteDeadline(_deadline time.Time) error { return nil }
 
-type cappedBuffer struct{ bytes.Buffer }
+type cappedBuffer struct{ buf bytes.Buffer } // not embedded, as io.Copy would bypass Write through its ReadFrom
 
 func (b *cappedBuffer) Write(p []byte) (int, error) {
-	if b.Len() > 4096 {
-		b.Reset()
+	if b.buf.Len() > 4096 {
+		b.buf.Reset()
 	}
-	return b.Buffer.Write(p)
+	return b.buf.Write(p)
 }
