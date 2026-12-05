@@ -177,7 +177,7 @@ func TestCacheServiceV2Lookups(t *testing.T) {
 
 	t.Run("an existing entry is not reserved twice", func(t *testing.T) {
 		again := v2Call(t, handler, testClient, "CreateCacheEntry", map[string]any{"key": "deps-abc", "version": "v1"})
-		assert.Equal(t, false, again["ok"])
+		assert.Equal(t, map[string]any{"ok": false}, again)
 	})
 
 	t.Run("a prefix of an existing key is still reserved", func(t *testing.T) {
@@ -291,6 +291,7 @@ func TestCacheServiceV2RefusalsAreTwirp(t *testing.T) {
 	}{
 		{"no bearer at all", "", `{"key":"k","version":"v"}`, http.StatusUnauthorized, twirpUnauthenticated},
 		{"a bearer nobody registered", "not-a-job", `{"key":"k","version":"v"}`, http.StatusUnauthorized, twirpUnauthenticated},
+		{"oversized reservation", testToken, `{"key":"k","version":"v"}` + strings.Repeat(" ", miB), http.StatusBadRequest, "malformed"},
 		{"a body that is not the request", testToken, `{`, http.StatusBadRequest, "malformed"},
 		{"a request missing its key", testToken, `{"version":"v"}`, http.StatusBadRequest, "invalid_argument"},
 	}
@@ -335,10 +336,10 @@ func TestCacheServiceV2ConcurrentSaveAndRetries(t *testing.T) {
 		return parsed.Path
 	}
 	assert.Equal(t, entryOf(first), entryOf(retry), "the same reservation, however freshly its URL is signed")
-	assert.Equal(t, false, reserve(&http.Client{Transport: &bearerTransport{token: otherJob}})["ok"],
+	otherClient := &http.Client{Transport: &bearerTransport{token: otherJob}}
+	assert.Equal(t, map[string]any{"ok": false}, reserve(otherClient),
 		"another job's reservation would be finalized against the first upload")
 
-	otherClient := &http.Client{Transport: &bearerTransport{token: otherJob}}
 	reserved := v2Call(t, handler, otherClient, "CreateCacheEntry", map[string]any{"key": "owned", "version": "v1"})
 	require.Equal(t, true, reserved["ok"])
 	require.Equal(t, http.StatusCreated, putBlob(t, reserved["signed_upload_url"].(string), content))
@@ -368,4 +369,5 @@ func TestCacheServiceV2ConcurrentSaveAndRetries(t *testing.T) {
 	})
 	assert.Equal(t, true, again["ok"], "a retry whose first answer was lost must not report a failed save")
 	assert.Equal(t, finalized["entry_id"], again["entry_id"])
+	assert.Equal(t, false, v2Call(t, handler, otherClient, "FinalizeCacheEntryUpload", map[string]any{"key": "deps", "version": "v1"})["ok"])
 }

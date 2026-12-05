@@ -15,10 +15,10 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"math"
 	"net/http"
 	"path"
 	"slices"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -39,7 +39,10 @@ import (
 const (
 	jobCleanupTimeout            = time.Minute
 	jobSummaryUploadPhaseTimeout = 15 * time.Second
+	maxTimeoutMinutes            = int32(math.MaxInt64 / time.Minute)
 )
+
+var maxPendingSummaryUploads = 64
 
 // jobSummaryTruncationMarker is appended to a summary that exceeded the size limit
 // so the rendered output makes the truncation visible instead of silently cutting off.
@@ -95,8 +98,11 @@ func printPrepareActions(rc *RunContext, preparers []actionPreparer) common.Exec
 			if !ok || strings.Contains(action.Step.Uses, "${{") || action.action != nil {
 				continue
 			}
+			if call := action.RunContext.caller; call != nil && call.checkout.URL != "" && strings.HasPrefix(action.Step.Uses, "$/") {
+				continue // resolves against the called workflow's checkout, which only the step's own prepare knows
+			}
 			github := action.RunContext.getGithubContext(common.WithLogger(ctx, logging.New(logging.DiscardHandler)))
-			remote, err := newRemoteAction(action.Step.Uses, github, action.RunContext.Config.GitHubInstance)
+			remote, err := newRemoteAction(action.Step.Uses, github, action.RunContext.Config.GitHubInstance, nil)
 			if err != nil || action.skipsLocalCheckout(remote, github) {
 				continue
 			}
@@ -169,14 +175,12 @@ func newJobExecutor(info jobInfo, sf stepFactory, rc *RunContext) common.Executo
 		return nil
 	})
 
+	var ids []string
 	for i, stepModel := range infoSteps {
 		if stepModel == nil {
 			return common.NewErrorExecutor(fmt.Errorf("invalid Step %v: missing run or uses key", i))
 		}
-		if stepModel.ID == "" {
-			stepModel.ID = strconv.Itoa(i)
-		}
-		stepModel.Number = i
+		ids = numberStep(stepModel, i, ids)
 
 		step, err := sf.newStep(stepModel, rc)
 		if err != nil {
@@ -203,6 +207,13 @@ func newJobExecutor(info jobInfo, sf stepFactory, rc *RunContext) common.Executo
 			postExecutor = postExec.Finally(postExecutor)
 		} else {
 			postExecutor = postExec
+		}
+	}
+
+	if err := checkStepIDs(ids); err != nil {
+		return func(ctx context.Context) error {
+			rc.setJobResult(ctx, false)
+			return err
 		}
 	}
 
@@ -400,7 +411,7 @@ func applyJobTimeout(ctx context.Context, rc *RunContext, job *model.Job) (conte
 			return nil, nil, fmt.Errorf("Error when evaluating 'timeout-minutes' for job '%s'. %w", rc.Run.JobID, err)
 		}
 		if minutes > 0 {
-			timeout := time.Duration(minutes) * time.Minute
+			timeout := time.Duration(min(minutes, maxTimeoutMinutes)) * time.Minute
 			ctx, cancel := context.WithTimeoutCause(ctx, timeout, jobTimeout(timeout))
 			return ctx, cancel, nil
 		}
@@ -441,13 +452,14 @@ func newStepSummaryUploads(ctx context.Context) *stepSummaryUploads {
 
 func (uploads *stepSummaryUploads) wait(ctx context.Context) {
 	defer uploads.cancel()
-	if len(uploads.steps) == 0 {
-		return
-	}
 	ctx, cancel := context.WithTimeout(ctx, jobSummaryUploadPhaseTimeout) // A slow endpoint must leave time for teardown.
 	defer cancel()
-	logger := common.Logger(ctx)
-	for _, upload := range uploads.steps {
+	uploads.waitPending(ctx, 0)
+}
+
+func (uploads *stepSummaryUploads) waitPending(ctx context.Context, keep int) bool {
+	for len(uploads.steps) > keep {
+		upload, logger := uploads.steps[0], common.Logger(ctx)
 		select {
 		case <-upload.done:
 			if upload.err != nil {
@@ -455,11 +467,13 @@ func (uploads *stepSummaryUploads) wait(ctx context.Context) {
 			} else if upload.status/100 != 2 {
 				logger.Warnf("job summary upload failed: status=%d", upload.status)
 			}
+			uploads.steps = slices.Delete(uploads.steps, 0, 1)
 		case <-ctx.Done():
 			logger.WithError(ctx.Err()).Warn("job summary upload timed out")
-			return
+			return false
 		}
 	}
+	return true
 }
 
 func processStepSummary(ctx context.Context, rc *RunContext, summaryPath string) {
@@ -468,16 +482,16 @@ func processStepSummary(ctx context.Context, rc *RunContext, summaryPath string)
 	if uploads == nil {
 		return
 	}
-	env := job.GetEnv()
+	env := job.Config.Env
 	if !hasJobSummaryCapability(env["GITEA_ACTIONS_CAPABILITIES"]) {
 		return
 	}
 	if rc != job {
-		job.Masks = appendUniqueMasks(slices.Clip(job.Masks), rc.Masks) // composite masks must survive later writes to the child's slice
+		job.Masks = common.AppendUnique(slices.Clip(job.Masks), rc.Masks) // composite masks must survive later writes to the child's slice
 		return
 	}
 	runtimeURL := strings.TrimSpace(env["ACTIONS_RUNTIME_URL"])
-	runtimeToken := strings.TrimSpace(env["ACTIONS_RUNTIME_TOKEN"])
+	runtimeToken := strings.TrimSpace(cmp.Or(job.runtimeToken, env["ACTIONS_RUNTIME_TOKEN"]))
 	runID := strings.TrimSpace(env["GITEA_RUN_ID"])
 	jobID := extractJobIDFromRuntimeToken(runtimeToken)
 	if runtimeURL == "" || runID == "" || jobID <= 0 {
@@ -486,6 +500,9 @@ func processStepSummary(ctx context.Context, rc *RunContext, summaryPath string)
 
 	body := readStepSummary(ctx, rc, summaryPath)
 	if len(body) == 0 {
+		return
+	}
+	if !uploads.waitPending(ctx, maxPendingSummaryUploads-1) {
 		return
 	}
 	url := fmt.Sprintf("%s/_apis/pipelines/workflows/%s/jobs/%d/steps/%d/summary", strings.TrimRight(runtimeURL, "/"), runID, jobID, rc.CurrentStepIndex)
@@ -546,7 +563,6 @@ func readStepSummary(ctx context.Context, rc *RunContext, summaryPath string) []
 }
 
 // For Gitea
-// instanceTransportFor returns InstanceTransport only for URLs on the registered address, as steps can rewrite the summary URL through GITHUB_ENV.
 func (c Config) instanceTransportFor(rawURL string) http.RoundTripper {
 	if !strings.HasPrefix(rawURL, c.GitHubInstance+"/") {
 		return nil

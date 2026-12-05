@@ -125,10 +125,12 @@ var (
 // PrefetchNode starts resolving a runner.node_version and downloading the builds the runner's jobs need, so jobs find them cached.
 func PrefetchNode(cacheDir, version string, host, docker, kubernetes bool) {
 	go func() {
+		defer common.RecoverPanic(new(error))
 		for _, build := range nodeBuildsFor(ResolveNodeVersion(version)) {
 			linux := build.goarch == runtime.GOARCH && strings.HasPrefix(build.name, "linux-")
 			if host && nodeFitsHost(build) || (docker || kubernetes) && linux {
 				go func() {
+					defer common.RecoverPanic(new(error))
 					binary, err := downloadNode(context.Background(), filepath.Join(cacheDir, "node"), build)
 					if err == nil && kubernetes && linux {
 						_, _ = nodeArchive(binary, build.release())
@@ -260,14 +262,19 @@ func downloadNode(ctx context.Context, dir string, build nodeBuild) (string, err
 	if failedAt, _ := failed.(time.Time); time.Since(failedAt) < 10*time.Minute {
 		return "", errors.New("its download failed recently")
 	}
-	download := nodeDownloads.DoChan(binary, func() (any, error) {
+	download := nodeDownloads.DoChan(binary, func() (result any, err error) {
+		defer func() {
+			if err != nil {
+				nodeFailures.Store(binary, time.Now())
+			}
+		}()
+		defer common.RecoverPanic(&err)
 		if _, err := os.Stat(binary); err == nil {
 			return binary, nil
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
 		defer cancel()
 		if err := fetchNode(ctx, dir, binary, build); err != nil {
-			nodeFailures.Store(binary, time.Now())
 			logging.Warnf("downloading Node.js %s for JavaScript actions failed: %v", build.version, err)
 			return nil, err
 		}

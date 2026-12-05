@@ -12,6 +12,7 @@ import (
 	"maps"
 	"slices"
 	"strings"
+	"uuid"
 
 	"gitea.com/gitea/runner/act/common"
 	"gitea.com/gitea/runner/act/common/logging"
@@ -271,11 +272,7 @@ func (sr *stepRun) setupShellCommand(ctx context.Context) (name, script string, 
 	}
 	sr.shellCommand = scCmd
 
-	name = step.ID
-	for rc := sr.RunContext; rc.Parent != nil; rc = rc.Parent {
-		name = fmt.Sprintf("%s-composite-%s", rc.Parent.CurrentStep, name)
-	}
-	name = "workflow/" + name
+	name = "workflow/" + uuid.New().String()
 
 	// Reference: https://github.com/actions/runner/blob/8109c962f09d9acc473d92c595ff43afceddb347/src/Runner.Worker/Handlers/ScriptHandlerHelpers.cs#L47-L64
 	// Reference: https://github.com/actions/runner/blob/8109c962f09d9acc473d92c595ff43afceddb347/src/Runner.Worker/Handlers/ScriptHandlerHelpers.cs#L19-L27

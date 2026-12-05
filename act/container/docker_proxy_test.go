@@ -223,6 +223,41 @@ func TestDockerProxy(t *testing.T) {
 		}
 	})
 
+	t.Run("bounded creates", func(t *testing.T) {
+		post := func(resource, headers string) *net.UnixConn {
+			t.Helper()
+			conn := dialProxy(t)
+			_, err := fmt.Fprintf(conn, "POST /%s/create HTTP/1.1\r\nHost: docker\r\nConnection: close\r\n%s\r\n\r\n", resource, headers)
+			require.NoError(t, err)
+			return conn
+		}
+		expect := func(conn *net.UnixConn, status int) {
+			t.Helper()
+			response, err := http.ReadResponse(bufio.NewReader(conn), nil)
+			require.NoError(t, err)
+			require.NoError(t, response.Body.Close())
+			require.Equal(t, status, response.StatusCode)
+		}
+		var active *net.UnixConn
+		for range 4 {
+			active = post("containers", "Expect: 100-continue\r\nContent-Length: 2")
+			expect(active, http.StatusContinue)
+		}
+		queued := post("volumes", "Content-Length: 0")
+		require.NoError(t, queued.SetReadDeadline(time.Now().Add(100*time.Millisecond)))
+		_, err := queued.Read(make([]byte, 1))
+		require.ErrorIs(t, err, os.ErrDeadlineExceeded)
+		require.NoError(t, queued.SetReadDeadline(time.Now().Add(5*time.Second)))
+		canceled := post("networks", "Content-Length: 0")
+		require.NoError(t, canceled.CloseWrite())
+		_, err = io.Copy(io.Discard, canceled)
+		require.NoError(t, err)
+		require.NoError(t, active.Close())
+		expect(queued, http.StatusCreated)
+		require.Len(t, bodies, 1)
+		<-bodies
+	})
+
 	t.Run("passes other requests through", func(t *testing.T) {
 		resp, err := client.Get("http://docker/v1.47/_ping")
 		require.NoError(t, err)

@@ -19,6 +19,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -95,6 +96,23 @@ func TestTransferServer(t *testing.T) {
 		taken, err := done()
 		assert.True(t, taken)
 		require.EqualError(t, err, "source gone")
+	})
+
+	t.Run("stalled write", func(t *testing.T) {
+		previous := transferStallTimeout
+		transferStallTimeout = 10 * time.Millisecond
+		defer func() { transferStallTimeout = previous }()
+		failed := make(chan error, 1)
+		request, done := server.offer(loopback, func(writer io.Writer) error {
+			_, err := io.Copy(writer, rand.Reader)
+			failed <- err
+			return err
+		})
+		defer func() { _, _ = done() }()
+		response, err := (&http.Client{Transport: &http.Transport{ForceAttemptHTTP2: true, TLSClientConfig: &tls.Config{InsecureSkipVerify: true}}}).Get(request.URL)
+		require.NoError(t, err)
+		defer response.Body.Close()
+		require.ErrorIs(t, <-failed, os.ErrDeadlineExceeded)
 	})
 
 	t.Run("the helper refuses a runner whose certificate does not match its pin", func(t *testing.T) {

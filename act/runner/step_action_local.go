@@ -76,7 +76,7 @@ func (sal *stepActionLocal) main() common.Executor {
 			return nil, nil, fmt.Errorf("max depth %d of symlinks exceeded while reading %s", maxSymlinkDepth, spath)
 		}
 
-		actionModel, err := sal.readAction(ctx, sal.Step, actionDir, "", localReader, os.WriteFile)
+		actionModel, err := sal.readAction(ctx, sal.Step, actionDir, "", localReader)
 		if err != nil {
 			return err
 		}

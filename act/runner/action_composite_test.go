@@ -135,6 +135,24 @@ func TestCompositeActionParity(t *testing.T) {
 		}
 		assert.Equal(t, []any{[]string{"second"}, []string{"first"}}, stepIDs)
 	})
+
+	t.Run("nesting limit", func(t *testing.T) {
+		rc := makeTestRC(t, "{}")
+		rc.JobContainer = &jobContainerMock{}
+		for range 100 {
+			rc = newTestCompositeRunContext(t, rc)
+		}
+		action := &model.Action{}
+		tooDeep := newTestCompositeRunContext(t, rc).compositeExecutor(action)
+		require.ErrorContains(t, tooDeep.pre(t.Context()), "maximum nesting depth of 100")
+		require.ErrorContains(t, tooDeep.main(t.Context()), "maximum nesting depth of 100")
+		require.NoError(t, tooDeep.post(t.Context()))
+		sibling := &stepActionLocal{RunContext: rc.Parent, Step: &model.Step{Uses: "./sibling"}, action: action}
+		allowed := sibling.getCompositeRunContext(t.Context(), nil)
+		require.Same(t, allowed, sibling.getCompositeRunContext(t.Context(), nil))
+		require.NoError(t, sibling.compositeSteps.pre(t.Context()))
+		require.NoError(t, sibling.compositeSteps.main(t.Context()))
+	})
 }
 
 func TestAppendUniqueMasks(t *testing.T) {
@@ -166,7 +184,7 @@ func TestAppendUniqueMasks(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			assert.Equal(t, tt.want, appendUniqueMasks(tt.dst, tt.src))
+			assert.Equal(t, tt.want, common.AppendUnique(tt.dst, tt.src))
 		})
 	}
 }

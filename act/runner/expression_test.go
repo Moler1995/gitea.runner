@@ -14,9 +14,11 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"gitea.com/gitea/runner/act/common"
+	"gitea.com/gitea/runner/act/common/logging"
 	"gitea.com/gitea/runner/act/common/logging/logtest"
 	"gitea.com/gitea/runner/act/container"
 
@@ -188,9 +190,12 @@ func TestGetHashFilesFunction(t *testing.T) {
 	})
 
 	const failureMessage = "hashFiles('dir''file, *.sum, 123, true, ') failed. Fail to hash files under directory '/workspace'"
+	digest := strings.Repeat("0123456789aBcDeF", 4)
+	marker := "__OUTPUT__" + digest + "__OUTPUT__"
 	for _, test := range []struct {
 		name    string
-		output  string
+		stdout  string
+		stderr  string
 		execErr error
 		copyErr error
 		hash    string
@@ -198,9 +203,15 @@ func TestGetHashFilesFunction(t *testing.T) {
 		warning bool
 		expired bool
 	}{
-		{name: "success", output: "patterns __OUTPUT__wrong__OUTPUT__ echoed\n__OUTPUT__digest__OUTPUT__", hash: "digest"},
-		{name: "no matches", output: "__OUTPUT____OUTPUT__"},
-		{name: "script failure", output: "Cannot find: node in PATH\n__OUTPUT__digest__OUTPUT__", execErr: container.ExitCodeError(1), err: failureMessage},
+		{
+			name:   "success",
+			stdout: "patterns __OUTPUT____OUTPUT__ echoed\n__OUTPUT__short__OUTPUT__\n__OUTPUT__" + strings.Repeat("x", 64) + "__OUTPUT__",
+			stderr: marker + "\r\n__OUTPUT____OUTPUT__\n",
+			hash:   digest,
+		},
+		{name: "long line", stdout: "__OUTPUT____OUTPUT__" + strings.Repeat(".", 65536) + "__OUTPUT____OUTPUT__\n" + marker, hash: digest},
+		{name: "no matches", stdout: "__OUTPUT____OUTPUT__", stderr: marker},
+		{name: "script failure", stderr: "Cannot find: node in PATH\n" + marker, execErr: container.ExitCodeError(1), err: failureMessage},
 		{name: "timeout", execErr: context.DeadlineExceeded, err: "hashFiles('dir''file, *.sum, 123, true, ') couldn't finish within 120 seconds"},
 		{name: "job deadline", execErr: context.DeadlineExceeded, expired: true, err: context.DeadlineExceeded.Error()},
 		{name: "node missing", execErr: fmt.Errorf("wrapped: %w", container.ExitCodeError(127)), warning: true},
@@ -218,7 +229,9 @@ func TestGetHashFilesFunction(t *testing.T) {
 				assert.Empty(t, user)
 				assert.Empty(t, workdir)
 				return func(_ctx context.Context) error {
-					_, err := io.WriteString(jobContainer.stderr, test.output)
+					_, err := io.WriteString(jobContainer.stdout, test.stdout)
+					require.NoError(t, err)
+					_, err = io.Copy(jobContainer.stderr, iotest.OneByteReader(strings.NewReader(test.stderr)))
 					require.NoError(t, err)
 					return test.execErr
 				}
@@ -521,7 +534,7 @@ jobs:
   call:
     uses: ./reuse.yml
     with: {flag: not-a-boolean}
-    secrets: {undeclared: "${{ secrets.token }}"}
+    secrets: {bad-mapped-from-var: "${{ secrets.token }}", mapped: "${{ vars.source }}", ACTIONS_STEP_DEBUG: "true"}
   inherit:
     uses: ./reuse.yml
     secrets: inherit
@@ -536,20 +549,25 @@ on:
     inputs:
       flag: {type: boolean, default: true}
 jobs:
-  test: {}
+  test: {name: "deploy ${{ secrets.mapped }}"}
 `))
 	require.NoError(t, err)
 	notCallable, err := model.ReadWorkflow(strings.NewReader("on: push\njobs:\n  test: {}\n"))
 	require.NoError(t, err)
 	config := &Config{
 		Secrets:             map[string]string{"token": "${{ github.token }}", "GITHUB_TOKEN": "github-token", "GITEA_TOKEN": "gitea-token"},
+		Vars:                map[string]string{"source": "mapped-from-var"},
 		PresetGitHubContext: &model.GithubContext{},
 		RuntimeTokens:       map[*model.Workflow]string{callerWorkflow: "caller-run"},
 	}
+	logs := logtest.NewWithLevel(logging.LevelDebug)
+	recorder := &maskRecorder{Handler: logging.DiscardHandler}
+	ctx := WithJobLoggerFactory(common.WithLoggerHandler(t.Context(), recorder), factoryFunc(func() logging.Handler { return logs }))
 	call := func(parent *RunContext, workflow *model.Workflow) *RunContext {
+		ctx := WithJobLogger(ctx, parent.Run.JobID, parent.Name, config, &parent.Masks, nil)
 		state := &caller{runContext: parent}
 		require.NoError(t, state.resolveInputs(t.Context(), workflow))
-		child, err := (&runnerImpl{config: config, caller: state}).newRunContext(t.Context(), &model.Run{Workflow: workflow, JobID: "test"}, nil)
+		child, err := (&runnerImpl{config: config, caller: state}).newRunContext(ctx, &model.Run{Workflow: workflow, JobID: "test"}, nil)
 		require.NoError(t, err)
 		return child
 	}
@@ -560,12 +578,19 @@ jobs:
 	}
 
 	called := resolve("call", callee)
+	assert.Equal(t, "deploy ***", called.Name)
 	assert.Equal(t, map[string]any{"flag": true}, called.caller.inputs)
-	assert.Equal(t, map[string]string{"undeclared": "${{ github.token }}", "GITHUB_TOKEN": "github-token", "GITEA_TOKEN": "gitea-token"}, called.workflowCallSecrets)
+	assert.Equal(t, map[string]string{"bad-mapped-from-var": "${{ github.token }}", "mapped": "mapped-from-var", "ACTIONS_STEP_DEBUG": "true", "GITHUB_TOKEN": "github-token", "GITEA_TOKEN": "gitea-token"}, called.workflowCallSecrets)
+	assert.Contains(t, recorder.masks, "mapped-from-var")
+	assert.NotContains(t, recorder.masks, "true")
+	for _, record := range logs.AllRecords() {
+		assert.NotContains(t, record.Message, "mapped-from-var")
+	}
 	assert.Equal(t, "caller-run", called.GetEnv()["ACTIONS_RUNTIME_TOKEN"])
 	inherited := resolve("inherit", notCallable)
 	assert.Empty(t, inherited.caller.inputs)
 	assert.Equal(t, map[string]string{"token": "${{ github.token }}", "GITHUB_TOKEN": "github-token", "GITEA_TOKEN": "gitea-token", "ACTIONS_RUNTIME_TOKEN": "caller-run"}, inherited.workflowCallSecrets)
+	assert.Equal(t, "***", inherited.maskSecrets("caller-run"))
 	assert.Equal(t, "${{ github.token }}:", resolve("override", callee).ExprEval.InterpolateName(t.Context(), "${{ secrets.GITHUB_TOKEN }}:${{ secrets.GITEA_TOKEN }}"))
 	middle, err := model.ReadWorkflow(strings.NewReader("on: workflow_call\njobs:\n  test: {uses: ./reuse.yml}\n"))
 	require.NoError(t, err)

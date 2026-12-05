@@ -55,6 +55,7 @@ spec:
       labels:
         app: runner
     spec:
+      automountServiceAccountToken: false
       restartPolicy: Always
       terminationGracePeriodSeconds: 10800 # keep above runner.shutdown_timeout, see README
       volumes:

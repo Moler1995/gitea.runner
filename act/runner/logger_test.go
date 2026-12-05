@@ -136,6 +136,7 @@ func TestValueMaskerEncodedSecrets(t *testing.T) {
 		{"XML expression and quotes", `"a'b&c<d>"`, []string{
 			`&quot;a&apos;b&amp;c&lt;d&gt;&quot;`, `"a''b&c<d>"`, `a'b&c<d>`,
 		}},
+		{"shell quotes", `a\b"c`, []string{`a\b\"c`}},
 		{"URI spaces", "a b", []string{"a%20b", "a+b"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

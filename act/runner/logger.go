@@ -177,6 +177,7 @@ var secretValueEncoders = []func(string) string{
 	url.PathEscape,
 	xmlDataEscaper.Replace,
 	trimDoubleQuotes,
+	strings.NewReplacer(`"`, `\"`).Replace,
 }
 
 // base64ShiftEncoder reproduces the 3-byte alignments of `Basic base64("user:token")`, and

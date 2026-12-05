@@ -19,7 +19,7 @@ func Test_generateWorkflow(t *testing.T) {
 		needs   map[string]*runnerv1.TaskNeed
 		assert  func(t *testing.T, wf *model.Workflow)
 		jobID   string
-		wantErr bool
+		wantErr string
 	}{
 		{
 			name: "has needs",
@@ -210,6 +210,11 @@ jobs:
 			jobID: "test",
 		},
 		{
+			name:    "empty job",
+			payload: "jobs:\n  test:\n",
+			wantErr: `job "test" has no body`,
+		},
+		{
 			name: "invalid yaml",
 			payload: `
 name: Bad workflow
@@ -222,14 +227,14 @@ jobs:
      bad-indent: true
 `,
 			needs:   map[string]*runnerv1.TaskNeed{},
-			wantErr: true,
+			wantErr: "yaml",
 		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			got, got1, err := generateWorkflow(&runnerv1.Task{WorkflowPayload: []byte(tt.payload), Needs: tt.needs})
-			if tt.wantErr {
-				require.Error(t, err)
+			if tt.wantErr != "" {
+				require.ErrorContains(t, err, tt.wantErr)
 				return
 			}
 			require.NoError(t, err)

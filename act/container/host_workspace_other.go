@@ -10,3 +10,8 @@ import "errors"
 func (e *HostEnvironment) UseWorkspace(_root, _repository string) error {
 	return errors.ErrUnsupported
 }
+
+func (*jobThread) start(call func()) func() {
+	call()
+	return func() {}
+}

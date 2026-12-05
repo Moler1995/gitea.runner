@@ -12,6 +12,8 @@ import (
 	"slices"
 	"strings"
 
+	"gitea.com/gitea/runner/act/common/logging"
+
 	"github.com/docker/cli/opts"
 	"github.com/kballard/go-shellquote"
 	"github.com/spf13/pflag"
@@ -23,7 +25,10 @@ const (
 	pullPolicyNever   = "never"
 )
 
-var pullPolicies = []string{pullPolicyAlways, pullPolicyMissing, pullPolicyNever}
+var (
+	errInvalidRunnerOptions = errors.New("invalid runner container options")
+	pullPolicies            = []string{pullPolicyAlways, pullPolicyMissing, pullPolicyNever}
+)
 
 // createFlags are the flags docker/cli registers on the `create` and `run` commands
 // instead of in addFlags, so they are not part of containerOptions.
@@ -57,15 +62,10 @@ func parseContainerOptions(options string) (*pflag.FlagSet, *containerOptions, *
 	cf := registerCreateFlags(flags)
 
 	args, err := shellquote.Split(options)
-	if err != nil {
-		return flags, copts, cf, fmt.Errorf("cannot split container options: '%s': '%w'", options, err)
+	if err == nil {
+		err = flags.Parse(args)
 	}
-
-	if err := flags.Parse(args); err != nil {
-		return flags, copts, cf, fmt.Errorf("cannot parse container options: '%s': '%w'", options, err)
-	}
-
-	return flags, copts, cf, nil
+	return flags, copts, cf, err
 }
 
 // createFlagsFromOptions reads the create-level flags that have to be known before the
@@ -84,20 +84,50 @@ func validateEnv(val string) (string, error) {
 	return val, nil
 }
 
-// rejectHostReadingOptions refuses the flags naming files that are read here, on the
-// runner, rather than in the container.
-func rejectHostReadingOptions(options string) error {
-	flags, _, _, err := parseContainerOptions(options)
+func applyWorkflowOptions(flags *pflag.FlagSet, runner *containerOptions, options string, privileged bool, logger *logging.Logger) error {
+	if flags.ArgsLenAtDash() >= 0 {
+		return nil
+	}
+	args, err := shellquote.Split(options)
 	if err != nil {
 		return err
 	}
-
-	for _, name := range []string{"env-file", "label-file"} {
-		if flags.Changed(name) {
-			return fmt.Errorf("container option --%s reads files from the runner and is not allowed in a workflow", name)
-		}
+	cpuCeiling := runner.cpus > 0 || runner.cpuQuota > 0
+	fixed := map[string]bool{
+		"user":       flags.Changed("user"),
+		"read-only":  runner.readonlyRootfs,
+		"cpus":       runner.cpuQuota > 0, // docker refuses it next to a quota
+		"cpu-quota":  cpuCeiling,
+		"cpu-period": cpuCeiling,
 	}
-	return nil
+	return flags.ParseAll(args, func(flag *pflag.Flag, value string) error {
+		if fixed[flag.Name] {
+			return nil
+		}
+		switch flag.Name {
+		case "env-file", "label-file":
+			return fmt.Errorf("container option --%s reads files from the runner and is not allowed in a workflow", flag.Name)
+		case "security-opt":
+			key, profile, _ := strings.Cut(strings.Replace(value, ":", "=", 1), "=")
+			if !privileged && key == "seccomp" && profile != "" && profile != seccompProfileDefault && profile != seccompProfileUnconfined {
+				logger.Warnf("container option %q in the workflow is not allowed when privileged mode is disabled and will be ignored", "--security-opt")
+				return nil
+			}
+		}
+		return flags.Set(flag.Name, value)
+	})
+}
+
+func cappedLimit[T ~int64](requested, ceiling T) T {
+	if ceiling > 0 && (requested <= 0 || requested > ceiling) {
+		return ceiling
+	}
+	return requested
+}
+
+func invalidRunnerOptions(err error) error {
+	logging.Errorf("%v: %v", errInvalidRunnerOptions, err)
+	return errInvalidRunnerOptions
 }
 
 func (cf *createFlags) validate() error {

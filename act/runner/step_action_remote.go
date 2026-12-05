@@ -53,7 +53,12 @@ func (sar *stepActionRemote) fetchAction(ctx context.Context, remote *remoteActi
 }
 
 func (sar *stepActionRemote) skipsLocalCheckout(remote *remoteAction, github *model.GithubContext) bool {
-	return remote.IsCheckout() && isLocalCheckout(github, sar.Step) && !sar.RunContext.Config.NoSkipCheckout
+	if !remote.checkout || sar.RunContext.Config.NoSkipCheckout {
+		return false
+	}
+	repository, hasRepository := sar.Step.With["repository"]
+	ref, hasRef := sar.Step.With["ref"]
+	return (!hasRepository || repository == github.Repository) && (!hasRef || ref == github.Ref)
 }
 
 func (sar *stepActionRemote) prepareActionExecutor() common.Executor {
@@ -63,27 +68,33 @@ func (sar *stepActionRemote) prepareActionExecutor() common.Executor {
 			return nil
 		}
 
-		// For gitea:
-		// Since actions can specify the download source via a url prefix.
-		// The prefix may contain some sensitive information that needs to be stored in secrets,
-		// so we need to interpolate the expression value for uses first.
-		uses, err := sar.RunContext.NewExpressionEvaluator(ctx).Interpolate(ctx, sar.Step.Uses)
-		if err != nil {
-			return fmt.Errorf("unable to interpolate uses: %w", err)
-		}
-		sar.Step.Uses = uses
-
-		github := sar.RunContext.getGithubContext(ctx)
-		if sar.remoteAction, err = newRemoteAction(sar.Step.Uses, github, sar.RunContext.Config.GitHubInstance); err != nil {
-			return err
+		rc := sar.RunContext
+		job := rc.topLevelRunContext()
+		github := getStepGithubContext(ctx, sar)
+		if sar.remoteAction == nil {
+			source := rc.parentAction
+			if source != nil {
+				github.ActionRepository, github.ActionRef = source.Org+"/"+source.Repo, source.Ref
+			}
+			uses, err := rc.newExpressionEvaluator(ctx, rc.GetEnv(), rc.getJobContext(), github, "job").Interpolate(ctx, sar.Step.Uses)
+			if err != nil {
+				return fmt.Errorf("unable to interpolate uses: %w", err)
+			}
+			if call := job.caller; source == nil && call != nil && call.checkout.URL != "" && strings.HasPrefix(uses, "$/") {
+				ownerURL, repo, _ := strings.CutLast(call.checkout.URL, "/")
+				base, owner, _ := strings.CutLast(ownerURL, "/")
+				source = &remoteAction{URL: base, Org: owner, Repo: repo, Ref: call.checkout.Ref}
+			}
+			if sar.remoteAction, err = newRemoteAction(uses, github, rc.Config.GitHubInstance, source); err != nil {
+				return err
+			}
 		}
 
 		if sar.skipsLocalCheckout(sar.remoteAction, github) {
 			common.Logger(ctx).Debugf("Skipping local actions/checkout because workdir was already copied")
 			return nil
 		}
-		job := sar.RunContext.topLevelRunContext()
-		key := sar.remoteAction.downloadKey(sar.RunContext.Config.DefaultActionURL())
+		key := sar.remoteAction.downloadKey(rc.Config.DefaultActionURL())
 		download := job.actionDownloads[key]
 		if download == nil {
 			download = &actionDownload{}
@@ -119,12 +130,11 @@ func (sar *stepActionRemote) prepareActionExecutor() common.Executor {
 		defer unlock()
 
 		remoteReader := func(filename string) (io.Reader, io.Closer, error) {
-			f, err := os.Open(filepath.Join(sar.actionDir, sar.remoteAction.Path, filename))
+			f, err := os.OpenInRoot(sar.actionDir, filepath.Join(sar.remoteAction.Path, filename))
 			return f, f, err
 		}
 
-		actionModel, err := sar.readAction(ctx, sar.Step, sar.actionDir, sar.remoteAction.Path, remoteReader, os.WriteFile)
-		sar.action = actionModel
+		sar.action, err = sar.readAction(ctx, sar.Step, sar.actionDir, sar.remoteAction.Path, remoteReader)
 		return err
 	}
 }
@@ -219,6 +229,7 @@ func (sar *stepActionRemote) getCompositeRunContext(ctx context.Context, inputs 
 	if sar.compositeRunContext == nil {
 		_, containerActionDir := getContainerActionPaths(sar)
 		sar.compositeRunContext = newCompositeRunContext(ctx, sar.RunContext, sar, containerActionDir, inputs)
+		sar.compositeRunContext.parentAction = sar.remoteAction
 		sar.compositeSteps = sar.compositeRunContext.compositeExecutor(sar.action)
 	} else {
 		// Re-evaluate environment here. For remote actions the environment
@@ -238,11 +249,12 @@ func (sar *stepActionRemote) getCompositeSteps() *compositeSteps {
 }
 
 type remoteAction struct {
-	URL  string
-	Org  string
-	Repo string
-	Path string
-	Ref  string
+	URL      string
+	Org      string
+	Repo     string
+	Path     string
+	Ref      string
+	checkout bool
 }
 
 func (ra *remoteAction) downloadKey(defaultURL string) string {
@@ -273,17 +285,18 @@ func (ra *remoteAction) Reference() string {
 	return fmt.Sprintf("%s@%s", repo, ra.Ref)
 }
 
-func (ra *remoteAction) IsCheckout() bool {
-	return ra.Org == "actions" && ra.Repo == "checkout"
-}
-
 // newRemoteAction resolves `self:` on instanceURL and `$/` in the enclosing composite action, else the workflow's repo and commit.
-func newRemoteAction(action string, github *model.GithubContext, instanceURL string) (*remoteAction, error) {
+func newRemoteAction(action string, github *model.GithubContext, instanceURL string, parent *remoteAction) (*remoteAction, error) {
 	uses, err := model.ParseActionUses(action)
 	if err != nil {
 		return nil, err
 	}
+	uses.Path = strings.TrimLeft(uses.Path, "/") // an empty segment is valid, as in owner/repo//path@ref
+	if uses.Path != "" && !filepath.IsLocal(uses.Path) {
+		return nil, fmt.Errorf("action path %q is outside the repository", uses.Path)
+	}
 	ra := &remoteAction{URL: uses.URL, Org: uses.Owner, Repo: uses.Repo, Path: uses.Path, Ref: uses.Ref}
+	ra.checkout = uses.Owner == "actions" && uses.Repo == "checkout" && (&model.Step{Uses: ra.Reference()}).Type() == model.StepTypeUsesActionRemote
 	switch uses.Kind {
 	case model.ActionUsesInstance:
 		if instanceURL == "" {
@@ -294,12 +307,12 @@ func newRemoteAction(action string, github *model.GithubContext, instanceURL str
 			ra.URL = "https://" + instanceURL
 		}
 	case model.ActionUsesSelfRepo:
-		repo, ref := github.ActionRepository, github.ActionRef
-		if repo == "" || ref == "" {
-			repo, ref = github.Repository, github.Sha
+		if parent != nil {
+			ra.URL, ra.Org, ra.Repo, ra.Ref = parent.URL, parent.Org, parent.Repo, parent.Ref
+			break
 		}
-		ra.Org, ra.Repo, _ = strings.Cut(repo, "/")
-		ra.URL, ra.Ref = github.ServerURL, ref
+		ra.Org, ra.Repo, _ = strings.Cut(github.Repository, "/")
+		ra.URL, ra.Ref = github.ServerURL, github.Sha
 		if ra.URL == "" {
 			return nil, fmt.Errorf("unable to resolve %q without a Gitea instance", action)
 		}

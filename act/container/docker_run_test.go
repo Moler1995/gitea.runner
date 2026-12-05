@@ -20,10 +20,12 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"gitea.com/gitea/runner/act/common"
@@ -123,6 +125,24 @@ func TestDockerSeedVolume(t *testing.T) {
 	content, err := io.ReadAll(reader)
 	require.NoError(t, err)
 	assert.Equal(t, "seeded", string(content))
+}
+
+func TestSeedVolumeCleanup(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	cli := &probeClient{
+		create: func(context.Context, mobyclient.ContainerCreateOptions) (mobyclient.ContainerCreateResult, error) {
+			return mobyclient.ContainerCreateResult{ID: "seed"}, nil
+		},
+		stat: func(string) error { cancel(); return nil },
+		remove: func(cleanupCtx context.Context, _id string, _opts mobyclient.ContainerRemoveOptions) (mobyclient.ContainerRemoveResult, error) {
+			require.NoError(t, cleanupCtx.Err())
+			deadline, _ := cleanupCtx.Deadline()
+			assert.WithinDuration(t, time.Now(), deadline, time.Minute)
+			return mobyclient.ContainerRemoveResult{}, assert.AnError
+		},
+	}
+	require.ErrorIs(t, (&containerReference{cli: cli, input: &NewContainerInput{}}).SeedVolume("volume", "", "complete", nil)(ctx), assert.AnError)
 }
 
 type mockDockerClient struct {
@@ -289,6 +309,17 @@ func TestDockerExecAbort(t *testing.T) {
 
 	conn.AssertExpectations(t)
 	client.AssertExpectations(t)
+
+	synctest.Test(t, func(t *testing.T) {
+		conn, peer := net.Pipe()
+		defer peer.Close()
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		start := time.Now()
+		err := (&containerReference{input: &NewContainerInput{}}).waitForCommand(ctx, mobyclient.NewHijackedResponse(conn, ""))
+		require.ErrorIs(t, err, context.Canceled)
+		assert.LessOrEqual(t, time.Since(start), DrainGracePeriod)
+	})
 }
 
 func TestDockerExecFailure(t *testing.T) {
@@ -418,6 +449,17 @@ func TestDockerReadIDStreamClosesWithItsContext(t *testing.T) {
 	client := &mockDockerClient{}
 	client.On("ExecCreate", mock.Anything, "123", mock.AnythingOfType("client.ExecCreateOptions")).
 		Return(mobyclient.ExecCreateResult{ID: "id"}, nil)
+	const bufferSize = 16
+	for line, want := range map[string]int{"42\n": 42, strings.Repeat(" ", bufferSize) + "42\n": 0} {
+		stream := bytes.NewReader(stdcopyFrame(stdcopy.Stdout, line))
+		client.On("ExecAttach", mock.Anything, "id", mobyclient.ExecAttachOptions{}).Return(mobyclient.ExecAttachResult{
+			Conn: &mockConn{}, Reader: bufio.NewReaderSize(stream, bufferSize),
+		}, nil).Once()
+		var got int
+		require.NoError(t, (&containerReference{id: "123", cli: client}).tryReadID("-u", func(id int) { got = id })(t.Context()))
+		assert.Equal(t, want, got)
+		assert.LessOrEqual(t, int(stream.Size())-stream.Len(), bufferSize)
+	}
 	client.On("ExecAttach", mock.Anything, "id", mobyclient.ExecAttachOptions{}).
 		Return(mobyclient.ExecAttachResult{HijackedResponse: mobyclient.NewHijackedResponse(conn, "")}, nil)
 	ctx, cancel := context.WithCancel(t.Context())
@@ -790,16 +832,38 @@ func TestMergeContainerConfigsKeepsTheRunnersFilesAndEnvToItself(t *testing.T) {
 		require.NoError(t, cr.mergeContainerConfigs(common.WithLogger(t.Context(), logger), &container.Config{}, &container.HostConfig{}))
 	}
 
-	logger := logging.New(logtest.New())
+	profile := filepath.Join(t.TempDir(), "profile.json")
+	host, warning := mergeOptions(t, "", shellquote.Join("--security-opt", "seccomp:"+profile), false)
+	assert.Empty(t, host.SecurityOpt)
+	require.Len(t, warning.AllRecords(), 1)
+	assert.Contains(t, warning.AllRecords()[0].Message, "--security-opt")
+	require.NoError(t, os.WriteFile(profile, []byte("{ }"), 0o600))
+	host, _ = mergeOptions(t, "--link=runner", shellquote.Join("--security-opt", "seccomp="+profile, "--link=service:db"), true)
+	assert.Equal(t, []string{"seccomp={}"}, host.SecurityOpt)
+	assert.Equal(t, []string{"runner", "service:db"}, host.Links)
+
+	hook := logtest.NewWithLevel(logging.LevelDebug)
 	cr := &containerReference{input: &NewContainerInput{
 		NetworkMode:     "bridge",
-		RunnerOptions:   "--env RUNNER_SECRET",
-		WorkflowOptions: "--env RUNNER_SECRET --env GIVEN=value",
+		RunnerOptions:   "--env RUNNER_SECRET -u 1001",
+		WorkflowOptions: "--env RUNNER_SECRET --env GIVEN=value -u 0",
 	}}
 
 	config := &container.Config{}
-	require.NoError(t, cr.mergeContainerConfigs(common.WithLogger(t.Context(), logger), config, &container.HostConfig{}))
+	require.NoError(t, cr.mergeContainerConfigs(common.WithLogger(t.Context(), logging.New(hook)), config, &container.HostConfig{}))
 	assert.Equal(t, []string{"RUNNER_SECRET", "RUNNER_SECRET", "GIVEN=value"}, config.Env)
+	assert.Equal(t, "1001", config.User)
+
+	cr.input.RunnerOptions, cr.input.WorkflowOptions = "--log-driver=none", "--log-opt=max-size=1m"
+	require.EqualError(t, cr.mergeContainerConfigs(t.Context(), config, &container.HostConfig{}), "cannot process container options: invalid logging opts for driver none")
+
+	runnerLog := logtest.SetDefault(t)
+	cr.input.RunnerOptions = "--unknown-operator-option"
+	require.EqualError(t, cr.mergeContainerConfigs(common.WithLogger(t.Context(), logging.New(hook)), config, &container.HostConfig{}), errInvalidRunnerOptions.Error())
+	require.Len(t, runnerLog.AllRecords(), 1)
+	assert.Equal(t, logging.LevelError, runnerLog.LastRecord().Level)
+	assert.Contains(t, runnerLog.LastRecord().Message, "unknown flag: --unknown-operator-option")
+	assert.Empty(t, hook.AllRecords())
 }
 
 func TestSanitizeOptionsHostConfig(t *testing.T) {
@@ -1061,15 +1125,20 @@ func TestMergeContainerConfigsWarnsOnlyAboutOptionsThatWereGiven(t *testing.T) {
 }
 
 func TestDockerCreateKeepsInputEntrypoint(t *testing.T) {
+	const defaults = "--memory=96m --memory-swap=-1 --pids-limit=64 --user=1234 --read-only --cpus=1.5 --restart=on-failure:3 --link=service:db --cap-drop=CHOWN -P --expose=1-4097"
+	_, parsed, _ := mustParse(t, defaults+" --init --network bridge --cap-drop NET_RAW")
+	wantHost := &container.HostConfig{Binds: []string{}, Mounts: []mount.Mount{}}
+	overlay(reflect.ValueOf(wantHost).Elem(), reflect.ValueOf(parsed).Elem(), false)
 	for _, entrypoint := range [][]string{nil, {"sleep", "3600"}} {
-		for _, optionEntrypoint := range []string{"/sbin/dumb-init", ""} {
+		for optionEntrypoint, runnerOptions := range map[string]string{"/sbin/dumb-init": "--entrypoint=runner-entrypoint", "": ""} {
 			logger, hook := logtest.NewLogger()
 			cr := &containerReference{
 				input: &NewContainerInput{
 					NetworkMode:     "bridge",
 					Entrypoint:      entrypoint,
-					RunnerOptions:   "--entrypoint=runner-entrypoint",
-					WorkflowOptions: "--entrypoint=" + optionEntrypoint + " --init",
+					Image:           "example:latest",
+					RunnerOptions:   runnerOptions,
+					WorkflowOptions: defaults + " --entrypoint=" + optionEntrypoint + " --init",
 				},
 				cli: &probeClient{create: func(_ctx context.Context, opts mobyclient.ContainerCreateOptions) (mobyclient.ContainerCreateResult, error) {
 					if len(entrypoint) > 0 {
@@ -1077,15 +1146,32 @@ func TestDockerCreateKeepsInputEntrypoint(t *testing.T) {
 					} else {
 						assert.Equal(t, []string{optionEntrypoint}, opts.Config.Entrypoint)
 					}
+					assert.Equal(t, "1234", opts.Config.User)
+					assert.Equal(t, "example:latest", opts.Config.Image)
+					assert.Len(t, opts.Config.ExposedPorts, 4097)
+					assert.Equal(t, wantHost, opts.HostConfig)
 					require.NotNil(t, opts.HostConfig.Init)
 					assert.True(t, *opts.HostConfig.Init)
 					return mobyclient.ContainerCreateResult{ID: "created"}, nil
 				}},
 			}
-			require.NoError(t, cr.create(nil, nil)(common.WithLogger(t.Context(), logger)))
+			require.NoError(t, cr.create(nil, []string{"NET_RAW"})(common.WithLogger(t.Context(), logger)))
 			assert.Equal(t, "created", cr.id)
 			assert.Equal(t, len(entrypoint) > 0, len(hook.AllRecords()) == 1)
 		}
+	}
+
+	const limits = "--memory=64m --memory-swap=128m --pids-limit=32 --cpus=1 --read-only"
+	for _, tc := range []struct{ runner, workflow, want string }{
+		{limits, "--memory=96m --memory-swap=-1 --pids-limit=0 --cpus=2 --cpu-quota=25000 --cpu-period=100000 --read-only=false", limits},
+		{limits, "--memory=32m --memory-swap=48m --pids-limit=16 --cpus=.5", "--memory=32m --memory-swap=48m --pids-limit=16 --cpus=.5 --read-only"},
+		{"--memory=64m --cpu-quota=50000", "--memory-swap=-1 --cpus=.25", "--memory=64m --memory-swap=128m --cpu-quota=50000"},
+		{"--memory=64m", "--memory=32m --memory-swap=48m", "--memory=32m --memory-swap=48m"},
+		{"--cpus=0 --memory=0 --cpu-period=100000 --read-only=false", "--memory=96m --memory-swap=128m --cpu-quota=50000 --read-only", "--memory=96m --memory-swap=128m --cpu-period=100000 --cpu-quota=50000 --read-only"},
+	} {
+		want, _ := mergeOptions(t, tc.want, "", true)
+		got, _ := mergeOptions(t, tc.runner, tc.workflow, true)
+		assert.Equal(t, want, got, tc)
 	}
 }
 

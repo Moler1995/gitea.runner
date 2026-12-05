@@ -191,6 +191,28 @@ func (rc *RunContext) refuseUnsecureCommand(ctx context.Context, command string)
 	return true
 }
 
+const maxStoredCommandBytes = 256 << 20
+
+func (rc *RunContext) storeCommandValue(values map[string]string, name, value string) {
+	job := rc.topLevelRunContext()
+	job.unsecureCommandMu.Lock()
+	previous, exists := values[name]
+	delta := len(value) - len(previous)
+	if !exists {
+		delta += len(name)
+	}
+	if total := job.storedCommandBytes + int64(delta); total <= maxStoredCommandBytes {
+		defer job.unsecureCommandMu.Unlock()
+		job.storedCommandBytes = total
+		values[name] = value
+		return
+	}
+	job.unsecureCommandMu.Unlock()
+	rc.unsecureCommandMu.Lock()
+	defer rc.unsecureCommandMu.Unlock()
+	rc.unsecureCommandErr = cmp.Or(rc.unsecureCommandErr, fmt.Errorf("the job's outputs and state are larger than %d bytes", maxStoredCommandBytes))
+}
+
 // isTruthyEnv mirrors GitHub's bool.TryParse: only "true", in any casing.
 func isTruthyEnv(v string) bool {
 	return strings.EqualFold(strings.TrimSpace(v), "true")
@@ -257,7 +279,7 @@ func (rc *RunContext) setOutput(ctx context.Context, kvPairs map[string]string, 
 		return
 	}
 
-	result.Outputs[kvPairs["name"]] = arg
+	rc.storeCommandValue(result.Outputs, kvPairs["name"], arg)
 }
 
 func (rc *RunContext) addPath(arg string) {
@@ -304,6 +326,6 @@ func (rc *RunContext) saveState(_ context.Context, kvPairs map[string]string, ar
 			state = map[string]string{}
 			rc.IntraActionState[stepID] = state
 		}
-		state[kvPairs["name"]] = arg
+		rc.storeCommandValue(state, kvPairs["name"], arg)
 	}
 }

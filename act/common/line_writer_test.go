@@ -6,6 +6,7 @@ package common
 
 import (
 	"io"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -43,6 +44,9 @@ func TestLineWriterBuffersAndFlushesLines(t *testing.T) {
 
 	FlushWriter(lineWriter)
 	assert.Equal(expected, lines)
+
+	write(strings.Repeat("x", MaxLineSize+1) + "\nnext\n")
+	assert.Equal([]string{"[output line longer than 16 MiB omitted]\n", "next\n"}, lines[len(lines)-2:])
 }
 
 func TestFlushWriterIgnoresNonFlusher(t *testing.T) {

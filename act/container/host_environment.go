@@ -346,7 +346,7 @@ func (e *HostEnvironment) exec(ctx context.Context, command []string, cmdline st
 		}()
 		go writeKeepAlive(logctx, ppty)
 	}
-	e.thread.run(func() { err = cmd.Start() })
+	defer e.thread.start(func() { err = cmd.Start() })()
 	if err != nil {
 		return err
 	}

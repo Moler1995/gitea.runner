@@ -7,14 +7,19 @@ package cmd
 import (
 	"cmp"
 	"context"
+	"crypto/sha256"
 	"encoding/json/v2"
 	"errors"
 	"fmt"
 	"io"
 	"maps"
 	"net"
+	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"regexp"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -23,6 +28,7 @@ import (
 	"gitea.com/gitea/runner/act/artifactcache"
 	"gitea.com/gitea/runner/act/artifacts"
 	"gitea.com/gitea/runner/act/common"
+	"gitea.com/gitea/runner/act/common/git"
 	"gitea.com/gitea/runner/act/common/logging"
 	"gitea.com/gitea/runner/act/runner"
 	"gitea.com/gitea/runner/internal/app/run"
@@ -71,7 +77,6 @@ type executeArgs struct {
 	debug                 bool
 	dryrun                bool
 	image                 string
-	cacheHandler          *artifactcache.Handler
 	network               string
 	githubInstance        string
 	toolCacheMode         string
@@ -186,20 +191,12 @@ func (i *executeArgs) eventJSON() (string, error) {
 	return string(merged), nil
 }
 
-func (i *executeArgs) LoadEnvs() map[string]string {
+func (i *executeArgs) LoadEnvs(cacheURL string) map[string]string {
 	envs := parseKVAndFile(i.envs, i.Envfile())
-
-	cacheURL := i.cacheHandler.ExternalURL()
-	if cacheURL == "" {
-		return envs
-	}
 	envs["ACTIONS_CACHE_URL"] = cacheURL + "/"
 	// The same server answers cache v2, which docker buildx reads from the results origin alone.
-	if envs["ACTIONS_RESULTS_URL"] == "" {
-		envs["ACTIONS_RESULTS_URL"] = cmp.Or(os.Getenv("ACTIONS_RESULTS_URL"), cacheURL)
-	}
+	envs["ACTIONS_RESULTS_URL"] = cmp.Or(envs["ACTIONS_RESULTS_URL"], cacheURL)
 	envs[runner.CacheServiceV2Env] = "true"
-
 	return envs
 }
 
@@ -358,6 +355,68 @@ func runExecList(out io.Writer, planner model.WorkflowPlanner, execArgs *execute
 	return nil
 }
 
+func execCacheRepo(ctx context.Context, workdir string) string {
+	gitValue := func(args ...string) string {
+		cmd := exec.CommandContext(ctx, "git", args...)
+		cmd.Dir = workdir
+		cmd.Env = slices.DeleteFunc(os.Environ(), func(entry string) bool {
+			name, _, _ := strings.Cut(entry, "=")
+			return slices.Contains(git.LocalEnvVars, strings.ToUpper(name))
+		})
+		value, err := cmd.Output()
+		if err != nil {
+			return ""
+		}
+		return strings.TrimSpace(string(value))
+	}
+	origin := gitValue("remote", "get-url", "origin")
+	if origin == "" {
+		return cmp.Or(gitValue("rev-parse", "--path-format=absolute", "--git-common-dir"), workdir)
+	}
+	if parsed, err := url.Parse(origin); err == nil && parsed.IsAbs() && parsed.Host != "" {
+		parsed.User = nil
+		origin = parsed.String()
+	} else if !filepath.IsAbs(origin) {
+		if host, _, scp := strings.Cut(origin, ":"); !scp || strings.ContainsAny(host, `/\`) {
+			origin = filepath.Join(gitValue("rev-parse", "--show-toplevel"), origin)
+		} else if strings.Contains(host, "@") {
+			_, origin, _ = strings.Cut(origin, "@")
+		}
+	}
+	return fmt.Sprintf("git:%x", sha256.Sum256([]byte(origin)))
+}
+
+func planWorkflows(plan *model.Plan) []*model.Workflow {
+	var workflows []*model.Workflow
+	seen := map[*model.Workflow]bool{}
+	for _, stage := range plan.Stages {
+		for _, job := range stage.Runs {
+			if !seen[job.Workflow] {
+				seen[job.Workflow] = true
+				workflows = append(workflows, job.Workflow)
+			}
+		}
+	}
+	return workflows
+}
+
+var execProxyPassword = regexp.MustCompile(`(?i)^https?_proxy=(?:[^:/?#]+://)?[^:/?#]*:([^/?#]+)@`)
+
+func execProxyMasks(env map[string]string) []string {
+	entries := os.Environ()
+	for name, value := range env {
+		entries = append(entries, name+"="+value)
+	}
+	var masks []string
+	for _, entry := range entries {
+		if match := execProxyPassword.FindStringSubmatch(entry); match != nil {
+			decoded, _ := url.PathUnescape(match[1])
+			masks = common.AppendUnique(masks, []string{match[1], cmp.Or(decoded, match[1])})
+		}
+	}
+	return masks
+}
+
 func (i *executeArgs) runnerConfig(eventName string, env, proxyEnv map[string]string, maxLifetime time.Duration, sharedToolCache bool) (*runner.Config, error) {
 	eventJSON, err := i.eventJSON()
 	if err != nil {
@@ -374,6 +433,7 @@ func (i *executeArgs) runnerConfig(eventName string, env, proxyEnv map[string]st
 		ProxyEnv:                          proxyEnv,
 		Vars:                              i.LoadVars(),
 		Secrets:                           i.LoadSecrets(),
+		ExtraMasks:                        execProxyMasks(env),
 		InsecureSecrets:                   i.insecureSecrets,
 		Privileged:                        i.privileged,
 		UsernsMode:                        i.usernsMode,
@@ -384,9 +444,6 @@ func (i *executeArgs) runnerConfig(eventName string, env, proxyEnv map[string]st
 		ContainerCapAdd:                   i.containerCapAdd,
 		ContainerCapDrop:                  i.containerCapDrop,
 		ContainerOptions:                  i.containerOptions,
-		ArtifactServerPath:                i.artifactServerPath,
-		ArtifactServerPort:                i.artifactServerPort,
-		ArtifactServerAddr:                i.artifactServerAddr,
 		NoSkipCheckout:                    i.noSkipCheckout,
 		NoNodeDownload:                    i.noNodeDownload,
 		EventName:                         eventName,
@@ -458,6 +515,14 @@ func runExec(ctx context.Context, execArgs *executeArgs) func(cmd *cobra.Command
 			maxLifetime = time.Until(deadline)
 		}
 
+		addr := execArgs.artifactServerAddr
+		if addr == "" {
+			ip := common.GetOutboundIP()
+			if ip == nil {
+				return errors.New("unable to determine outbound IP address")
+			}
+			addr = ip.String()
+		}
 		// init a cache server
 		handler, err := artifactcache.StartHandler(artifactcache.Options{
 			Policy: run.CachePolicy(&config.Config{Cache: config.DefaultCache()}),
@@ -466,28 +531,20 @@ func runExec(ctx context.Context, execArgs *executeArgs) func(cmd *cobra.Command
 		if err != nil {
 			return err
 		}
-		logging.Infof("cache handler listens on: %v", handler.ExternalURL())
-		execArgs.cacheHandler = handler
+		defer handler.Close()
+		cacheURL := handler.ExternalURL()
+		logging.Infof("cache handler listens on: %v", cacheURL)
 
-		if len(execArgs.artifactServerAddr) == 0 {
-			ip := common.GetOutboundIP()
-			if ip == nil {
-				return errors.New("unable to determine outbound IP address")
-			}
-			execArgs.artifactServerAddr = ip.String()
-		}
-
-		if len(execArgs.artifactServerPath) == 0 {
-			tempDir, err := os.MkdirTemp("", "gitea-act-")
+		artifactPath := execArgs.artifactServerPath
+		if artifactPath == "" {
+			artifactPath, err = os.MkdirTemp("", "gitea-act-")
 			if err != nil {
-				fmt.Println(err)
+				return err
 			}
-			defer os.RemoveAll(tempDir)
-
-			execArgs.artifactServerPath = tempDir
+			defer os.RemoveAll(artifactPath)
 		}
 
-		env := execArgs.LoadEnvs()
+		env := execArgs.LoadEnvs(cacheURL)
 
 		// no service aliases: exec builds one config for the whole plan
 		run.BypassProxyForDockerHost(os.Getenv("DOCKER_HOST"))
@@ -506,23 +563,6 @@ func runExec(ctx context.Context, execArgs *executeArgs) func(cmd *cobra.Command
 		}
 
 		config.Env["ACT_EXEC"] = "true"
-		inheritedToken := cmp.Or(env["ACTIONS_RUNTIME_TOKEN"], os.Getenv("ACTIONS_RUNTIME_TOKEN"))
-		config.RuntimeTokens = map[*model.Workflow]string{}
-		sameFile := map[string]int{}
-		for _, stage := range plan.Stages {
-			for _, run := range stage.Runs {
-				if config.RuntimeTokens[run.Workflow] != "" {
-					continue
-				}
-				sameFile[run.Workflow.File]++
-				workflowRun := fmt.Sprintf("%s/%s/%d", cmp.Or(env["GITHUB_RUN_ID"], "1"), run.Workflow.File, sameFile[run.Workflow.File]) // each workflow its own run as on GitHub, also when file names repeat across directories
-				token := cmp.Or(inheritedToken, artifacts.LocalRuntimeToken(workflowRun, maxLifetime))
-				config.RuntimeTokens[run.Workflow] = token
-				config.ExtraMasks = append(config.ExtraMasks, token)
-				handler.RegisterJob(token, artifactcache.JobCredential{Repo: "__local/__exec", Results: "http://" + net.JoinHostPort(execArgs.artifactServerAddr, execArgs.artifactServerPort)})
-			}
-		}
-
 		config.Token = cmp.Or(config.Secrets["GITEA_TOKEN"], config.Secrets["GITHUB_TOKEN"])
 
 		if !execArgs.debug {
@@ -530,22 +570,53 @@ func runExec(ctx context.Context, execArgs *executeArgs) func(cmd *cobra.Command
 			config.JobLoggerLevel = &logLevel
 		}
 
-		r, err := runner.New(config)
-		if err != nil {
-			return err
-		}
-
-		artifactCancel := artifacts.Serve(ctx, execArgs.artifactServerPath, execArgs.artifactServerAddr, execArgs.artifactServerPort)
-		logging.Debugf("artifacts server started at %s:%s", execArgs.artifactServerPath, execArgs.artifactServerPort)
-
-		ctx = common.WithDryrun(ctx, execArgs.dryrun)
-		executor := r.NewPlanExecutor(plan).Finally(func(ctx context.Context) error {
-			artifactCancel()
-			return nil
+		scope := artifactcache.JobCredential{Repo: execCacheRepo(ctx, config.Workdir)}
+		return artifacts.Serve(ctx, artifactPath, addr, execArgs.artifactServerPort, func(server *artifacts.Server) error {
+			scope.Results = "http://" + net.JoinHostPort(addr, server.Port)
+			workflows := planWorkflows(plan)
+			providedToken := env["ACTIONS_RUNTIME_TOKEN"]
+			if providedToken != "" && len(workflows) > 1 {
+				return errors.New("ACTIONS_RUNTIME_TOKEN requires a single workflow, select one with --workflows")
+			}
+			env["ACTIONS_RUNTIME_URL"] = cmp.Or(env["ACTIONS_RUNTIME_URL"], scope.Results+"/")
+			runID := cmp.Or(env["GITHUB_RUN_ID"], "1")
+			env["GITHUB_RUN_ID"] = runID
+			config.RuntimeTokens = make(map[*model.Workflow]string, len(workflows))
+			sameFile := map[string]int{}
+			var nextRun func(string) error
+			nextRun = func(token string) error {
+				if token != "" {
+					defer handler.RegisterJob(token, scope)()
+					config.RuntimeTokens[workflows[0]] = token
+					config.ExtraMasks = append(config.ExtraMasks, token)
+					workflows = workflows[1:]
+				}
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+				if len(workflows) > 0 {
+					file := workflows[0].File
+					sameFile[file]++
+					return server.WithRun(runID, fmt.Sprintf("%s/%s/%d", runID, file, sameFile[file]), providedToken, maxLifetime, nextRun)
+				}
+				r, err := runner.New(config)
+				if err != nil {
+					return err
+				}
+				return r.NewPlanExecutor(plan)(common.WithDryrun(ctx, execArgs.dryrun))
+			}
+			return nextRun("")
 		})
-
-		return executor(ctx)
 	}
+}
+
+func defaultExecSocket(path string) string {
+	if host := os.Getenv("DOCKER_HOST"); host == "unix://"+path || host == "" && runtime.GOOS != "windows" {
+		if info, err := os.Stat(path); err != nil || info.Mode()&os.ModeSocket == 0 {
+			return "-"
+		}
+	}
+	return path
 }
 
 func loadExecCmd(ctx context.Context) *cobra.Command {
@@ -579,7 +650,7 @@ func loadExecCmd(ctx context.Context) *cobra.Command {
 	execCmd.Flags().BoolVar(&execArg.privileged, "privileged", false, "use privileged mode")
 	execCmd.Flags().StringVar(&execArg.usernsMode, "userns", "", "user namespace to use")
 	execCmd.PersistentFlags().StringVarP(&execArg.containerArchitecture, "container-architecture", "", "", "Architecture which should be used to run containers, e.g.: linux/amd64. If not specified, will use host default architecture. Requires Docker server API Version 1.41+. Ignored on earlier Docker server platforms.")
-	execCmd.PersistentFlags().StringVarP(&execArg.containerDaemonSocket, "container-daemon-socket", "", "/var/run/docker.sock", "Path to Docker daemon socket which will be mounted to containers")
+	execCmd.PersistentFlags().StringVarP(&execArg.containerDaemonSocket, "container-daemon-socket", "", defaultExecSocket("/var/run/docker.sock"), "Docker daemon socket to mount in containers (defaults to /var/run/docker.sock when available locally or using another Docker host, - disables the mount)")
 	execCmd.Flags().BoolVar(&execArg.useGitIgnore, "use-gitignore", true, "Controls whether paths specified in .gitignore should be copied into container")
 	execCmd.Flags().StringArrayVarP(&execArg.containerCapAdd, "container-cap-add", "", []string{}, "kernel capabilities to add to the workflow containers (e.g. --container-cap-add SYS_PTRACE)")
 	execCmd.Flags().StringArrayVarP(&execArg.containerCapDrop, "container-cap-drop", "", []string{}, "kernel capabilities to remove from the workflow containers (e.g. --container-cap-drop SYS_PTRACE)")

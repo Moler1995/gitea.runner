@@ -6,17 +6,22 @@ package artifacts
 
 import (
 	"context"
+	cryptorand "crypto/rand"
+	"encoding/base64"
 	"encoding/json/v2"
 	"errors"
 	"fmt"
 	"io"
 	"io/fs"
+	"math/rand/v2"
 	"net"
 	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"gitea.com/gitea/runner/act/common"
@@ -52,39 +57,32 @@ type ResponseMessage struct {
 
 var gzipExtension = ".gz__"
 
-func safeResolve(baseDir, relPath string) string {
-	return filepath.Join(baseDir, filepath.Clean(filepath.Join(string(os.PathSeparator), relPath)))
+func artifactPath(name string) string {
+	return filepath.Join(".", filepath.Clean(string(os.PathSeparator)+name))
 }
 
 func writeJSON(w http.ResponseWriter, value any) {
-	data, err := json.Marshal(value)
-	if err != nil {
-		panic(err)
-	}
-	if _, err := w.Write(data); err != nil {
+	if err := json.MarshalWrite(w, value); err != nil {
 		panic(err)
 	}
 }
 
-func uploads(router *http.ServeMux, baseDir string) {
-	router.HandleFunc("POST /_apis/pipelines/workflows/{runId}/artifacts", func(w http.ResponseWriter, req *http.Request) {
+func uploads(router *http.ServeMux, root *os.Root, runID string) {
+	router.HandleFunc("POST /_apis/pipelines/workflows/"+runID+"/artifacts", func(w http.ResponseWriter, req *http.Request) {
 		writeJSON(w, FileContainerResourceURL{
-			FileContainerResourceURL: fmt.Sprintf("http://%s/upload/%s", req.Host, req.PathValue("runId")),
+			FileContainerResourceURL: fmt.Sprintf("http://%s/upload/%s", req.Host, runID),
 		})
 	})
 
-	router.HandleFunc("PUT /upload/{runId}", func(w http.ResponseWriter, req *http.Request) {
+	router.HandleFunc("PUT /upload/"+runID, func(w http.ResponseWriter, req *http.Request) {
 		itemPath := req.URL.Query().Get("itemPath")
 
 		if req.Header.Get("Content-Encoding") == "gzip" {
 			itemPath += gzipExtension
 		}
 
-		safePath := safeResolve(safeResolve(baseDir, req.PathValue("runId")), itemPath)
+		safePath := artifactPath(itemPath)
 
-		if err := os.MkdirAll(filepath.Dir(safePath), os.ModePerm); err != nil {
-			panic(err)
-		}
 		var start int64
 		if contentRange := req.Header.Get("Content-Range"); contentRange != "" {
 			if _, err := fmt.Sscanf(contentRange, "bytes %d-", &start); err != nil || start < 0 {
@@ -96,20 +94,17 @@ func uploads(router *http.ServeMux, baseDir string) {
 		if start == 0 {
 			flags |= os.O_TRUNC
 		}
-		file, err := os.OpenFile(safePath, flags, 0o644)
+		if err := root.MkdirAll(filepath.Dir(safePath), os.ModePerm); err != nil {
+			http.Error(w, "cannot create artifact directory", http.StatusBadRequest)
+			return
+		}
+		file, err := root.OpenFile(safePath, flags, 0o644)
 		if err != nil {
-			panic(err)
+			http.Error(w, "cannot open artifact", http.StatusBadRequest)
+			return
 		}
 		defer file.Close()
-		if _, err := file.Seek(start, io.SeekStart); err != nil {
-			panic(err)
-		}
-		if req.Body == nil {
-			panic(errors.New("no body given"))
-		}
-
-		_, err = io.Copy(file, req.Body)
-		if err != nil {
+		if _, err := io.Copy(io.NewOffsetWriter(file, start), req.Body); err != nil {
 			panic(err)
 		}
 
@@ -118,20 +113,19 @@ func uploads(router *http.ServeMux, baseDir string) {
 		})
 	})
 
-	router.HandleFunc("PATCH /_apis/pipelines/workflows/{runId}/artifacts", func(w http.ResponseWriter, _req *http.Request) {
+	router.HandleFunc("PATCH /_apis/pipelines/workflows/"+runID+"/artifacts", func(w http.ResponseWriter, _req *http.Request) {
 		writeJSON(w, ResponseMessage{
 			Message: "success",
 		})
 	})
 }
 
-func downloads(router *http.ServeMux, baseDir string) {
-	router.HandleFunc("GET /_apis/pipelines/workflows/{runId}/artifacts", func(w http.ResponseWriter, req *http.Request) {
-		runID := req.PathValue("runId")
-
-		entries, err := os.ReadDir(safeResolve(baseDir, runID))
+func downloads(router *http.ServeMux, root *os.Root, runID string) {
+	router.HandleFunc("GET /_apis/pipelines/workflows/"+runID+"/artifacts", func(w http.ResponseWriter, req *http.Request) {
+		entries, err := fs.ReadDir(root.FS(), ".")
 		if err != nil && !os.IsNotExist(err) {
-			panic(err)
+			http.NotFound(w, req)
+			return
 		}
 
 		var list []NamedFileContainerResourceURL
@@ -148,13 +142,12 @@ func downloads(router *http.ServeMux, baseDir string) {
 		})
 	})
 
-	router.HandleFunc("GET /download/{container}", func(w http.ResponseWriter, req *http.Request) {
-		container := req.PathValue("container")
+	router.HandleFunc("GET /download/"+runID, func(w http.ResponseWriter, req *http.Request) {
 		itemPath := req.URL.Query().Get("itemPath")
-		safePath := safeResolve(baseDir, filepath.Join(container, itemPath))
+		safePath := artifactPath(itemPath)
 
 		var files []ContainerItem
-		err := filepath.WalkDir(safePath, func(path string, entry fs.DirEntry, err error) error {
+		err := fs.WalkDir(root.FS(), filepath.ToSlash(safePath), func(path string, entry fs.DirEntry, err error) error {
 			if err != nil {
 				return err
 			}
@@ -170,13 +163,14 @@ func downloads(router *http.ServeMux, baseDir string) {
 				files = append(files, ContainerItem{
 					Path:            filepath.ToSlash(filepath.Join(itemPath, rel)),
 					ItemType:        "file",
-					ContentLocation: (&url.URL{Scheme: "http", Host: req.Host, Path: "/artifact/" + container + "/" + itemPath + "/" + filepath.ToSlash(rel)}).String(),
+					ContentLocation: "http://" + req.Host + "/artifact/" + runID + "/" + (&url.URL{Path: itemPath + "/" + filepath.ToSlash(rel)}).EscapedPath(),
 				})
 			}
 			return nil
 		})
 		if err != nil && !os.IsNotExist(err) {
-			panic(err)
+			http.NotFound(w, req)
+			return
 		}
 
 		writeJSON(w, ContainerItemResponse{
@@ -184,15 +178,16 @@ func downloads(router *http.ServeMux, baseDir string) {
 		})
 	})
 
-	router.HandleFunc("GET /artifact/{path...}", func(w http.ResponseWriter, req *http.Request) {
-		safePath := safeResolve(baseDir, req.PathValue("path"))
+	router.HandleFunc("GET /artifact/"+runID+"/{path...}", func(w http.ResponseWriter, req *http.Request) {
+		safePath := artifactPath(req.PathValue("path"))
 
-		file, err := os.Open(safePath)
+		file, err := root.Open(safePath)
 		if err != nil {
 			// try gzip file
-			file, err = os.Open(safePath + gzipExtension)
+			file, err = root.Open(safePath + gzipExtension)
 			if err != nil {
-				panic(err)
+				http.NotFound(w, req)
+				return
 			}
 			w.Header().Add("Content-Encoding", "gzip")
 		}
@@ -205,45 +200,139 @@ func downloads(router *http.ServeMux, baseDir string) {
 	})
 }
 
-func Serve(ctx context.Context, artifactPath, addr, port string) context.CancelFunc {
-	serverContext, cancel := context.WithCancel(ctx)
-	logger := common.Logger(serverContext)
+type Server struct {
+	Port        string
+	storage, v4 *os.Root
+	handlers    sync.Map
+	lastID      atomic.Int64
+}
 
+func backendID(token string) string {
+	_, payload, _ := strings.Cut(token, ".")
+	payload, _, _ = strings.Cut(payload, ".")
+	data, _ := base64.RawURLEncoding.DecodeString(payload)
+	var claims struct {
+		Scp string `json:"scp"`
+	}
+	if json.Unmarshal(data, &claims) == nil {
+		for scope := range strings.FieldsSeq(claims.Scp) {
+			if ids, ok := strings.CutPrefix(scope, "Actions.Results:"); ok {
+				id, _, _ := strings.Cut(ids, ":")
+				return id
+			}
+		}
+	}
+	return ""
+}
+
+func openDir(parent *os.Root, name string) (*os.Root, error) {
+	if err := parent.Mkdir(name, 0o755); err != nil && !errors.Is(err, fs.ErrExist) {
+		return nil, err
+	}
+	root, err := parent.OpenRoot(name)
+	if err != nil {
+		return nil, err
+	}
+	entry, _ := parent.Lstat(name)
+	pinned, _ := root.Stat(".")
+	if !os.SameFile(entry, pinned) {
+		root.Close()
+		return nil, fmt.Errorf("artifact directory %q is a link or has changed", name)
+	}
+	return root, nil
+}
+
+func (s *Server) WithRun(runID, workflowRun, token string, lifetime time.Duration, execute func(token string) error) error {
+	id := fileName(workflowRun)
+	if token == "" {
+		token = LocalRuntimeToken(workflowRun, lifetime)
+	}
+	files, err := openDir(s.storage, id)
+	if err != nil {
+		return err
+	}
+	defer files.Close()
+	blobs, err := openDir(s.v4, fileName(id))
+	if err != nil {
+		return err
+	}
+	defer blobs.Close()
+	api := http.NewServeMux()
+	segment := strings.ReplaceAll(url.PathEscape(runID), ".", "%2e")
+	uploads(api, files, segment)
+	downloads(api, files, segment)
+	v4 := &serverV4{root: blobs, blobPath: "/blobs/" + id, key: cryptorand.Text(), lastID: &s.lastID, backendID: backendID(token)}
+	twirp(api, v4, "CreateArtifact", v4.createArtifact)
+	twirp(api, v4, "FinalizeArtifact", v4.finalizeArtifact)
+	twirp(api, v4, "ListArtifacts", v4.listArtifacts)
+	twirp(api, v4, "GetSignedArtifactURL", v4.getSignedArtifactURL)
+	twirp(api, v4, "DeleteArtifact", v4.deleteArtifact)
+	if _, exists := s.handlers.LoadOrStore(v4.blobPath, http.HandlerFunc(v4.serveBlob)); exists {
+		return errors.New("duplicate artifact run")
+	}
+	defer s.handlers.Delete(v4.blobPath)
+	if _, exists := s.handlers.LoadOrStore("Bearer "+token, api); exists {
+		return errors.New("duplicate artifact bearer")
+	}
+	defer s.handlers.Delete("Bearer " + token)
+	return execute(token)
+}
+
+func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	key := r.URL.Path
+	if !strings.HasPrefix(key, "/blobs/") {
+		scheme, token, _ := strings.Cut(r.Header.Get("Authorization"), " ")
+		key = ""
+		if strings.EqualFold(scheme, "Bearer") {
+			key = "Bearer " + token
+		}
+	}
+	handler, _ := s.handlers.Load(key)
+	if handler, ok := handler.(http.Handler); ok {
+		handler.ServeHTTP(w, r)
+	} else {
+		w.Header().Set("WWW-Authenticate", "Bearer")
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusUnauthorized)
+		writeJSON(w, map[string]string{"code": "unauthenticated", "msg": "unknown bearer token"})
+	}
+}
+
+func Serve(ctx context.Context, artifactPath, addr, port string, execute func(*Server) error) error {
 	if artifactPath == "" {
-		return cancel
+		return execute(nil)
 	}
-
-	router := http.NewServeMux()
-
+	if err := os.MkdirAll(artifactPath, 0o755); err != nil {
+		return err
+	}
+	storage, err := os.OpenRoot(artifactPath)
+	if err != nil {
+		return err
+	}
+	defer storage.Close()
+	v4, err := openDir(storage, "v4")
+	if err != nil {
+		return err
+	}
+	defer v4.Close()
+	listener, err := net.Listen("tcp", net.JoinHostPort(addr, port))
+	if err != nil {
+		return err
+	}
+	defer listener.Close()
+	_, port, _ = net.SplitHostPort(listener.Addr().String())
+	artifacts := &Server{Port: port, storage: storage, v4: v4}
+	artifacts.lastID.Store(rand.Int64N(1 << 52))
+	server := &http.Server{Handler: artifacts, ReadHeaderTimeout: 2 * time.Second}
+	logger := common.Logger(ctx)
 	logger.Debugf("Artifacts base path '%s'", artifactPath)
-	uploads(router, artifactPath)
-	downloads(router, artifactPath)
-	registerV4(router, artifactPath)
-
-	server := &http.Server{
-		Addr:              net.JoinHostPort(addr, port),
-		ReadHeaderTimeout: 2 * time.Second,
-		Handler:           router,
-	}
-
-	// run server
 	go func() {
-		logger.Infof("Start server on http://%s", server.Addr)
-		if err := server.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+		logger.Infof("Start server on http://%s", listener.Addr())
+		if err := server.Serve(listener); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			logger.Error(err)
-			os.Exit(1)
 		}
 	}()
-
-	// wait for cancel to gracefully shutdown server
-	go func() {
-		<-serverContext.Done()
-
-		if err := server.Shutdown(ctx); err != nil {
-			logger.Errorf("Failed shutdown gracefully - force shutdown: %v", err)
-			server.Close()
-		}
-	}()
-
-	return cancel
+	defer server.Close()
+	defer context.AfterFunc(ctx, func() { server.Close() })()
+	return execute(artifacts)
 }

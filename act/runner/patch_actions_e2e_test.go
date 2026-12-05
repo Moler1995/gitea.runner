@@ -333,7 +333,7 @@ func TestCodeSplitActionFindsTheCacheService(t *testing.T) {
 	}
 	t.Setenv("CARGO_HOME", tempDirPath(t))
 
-	for _, entry := range patchedScripts(t.Context(), dir, actionScriptPaths(dir, dir, action)) {
+	for _, entry := range patchedScripts(t.Context(), dir, actionScriptPaths(dir, dir, action), maxPatchedActionSize) {
 		require.NoError(t, os.WriteFile(filepath.Join(dir, entry.Name), []byte(entry.Body), 0o600))
 	}
 	out := runActionEntrypoint(t, filepath.Join(dir, action.Runs.Main),

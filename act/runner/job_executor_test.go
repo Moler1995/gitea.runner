@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -54,6 +55,26 @@ func TestJobExecutor(t *testing.T) {
 			t.Parallel()
 			table.runTest(ctx, t, &Config{})
 		})
+	}
+
+	for _, steps := range [][]model.Step{
+		{{ID: "1", Run: "echo ok"}, {Run: "echo ok"}},
+		{{ID: "buildΣ", Run: "true"}, {ID: "BUILDς", Run: "true"}},
+	} {
+		rc := makeTestRC(t, "{}")
+		rc.Run.Job().Steps = []*model.Step{&steps[0], &steps[1]}
+		jobErr := newJobExecutor(rc, &stepFactoryImpl{}, rc)(ctx)
+		rc.JobContainer = &jobContainerMock{}
+		compositeErr := rc.compositeExecutor(&model.Action{Runs: model.ActionRuns{Steps: steps}}).pre(t.Context())
+		if steps[1].ID == "" {
+			require.NoError(t, jobErr)
+			require.Equal(t, "success", rc.Run.Job().Result)
+			require.NoError(t, compositeErr)
+		} else {
+			require.ErrorContains(t, jobErr, "duplicate step ID")
+			require.Equal(t, "failure", rc.Run.Job().Result)
+			require.ErrorContains(t, compositeErr, "duplicate step ID")
+		}
 	}
 }
 
@@ -200,7 +221,7 @@ func newPrefetchRunContext(t *testing.T) *RunContext {
 func newRemotePreparers(rc *RunContext, uses ...string) []actionPreparer {
 	preparers := make([]actionPreparer, 0, len(uses))
 	for _, use := range uses {
-		preparers = append(preparers, &stepActionRemote{Step: &model.Step{Uses: use}, RunContext: rc, readAction: func(_ctx context.Context, _step *model.Step, _actionDir, _actionPath string, _readFile actionYamlReader, _writeFile fileWriter) (*model.Action, error) {
+		preparers = append(preparers, &stepActionRemote{Step: &model.Step{Uses: use}, RunContext: rc, readAction: func(_ctx context.Context, _step *model.Step, _actionDir, _actionPath string, _readFile actionYamlReader) (*model.Action, error) {
 			return &model.Action{}, nil
 		}})
 	}
@@ -598,14 +619,13 @@ func fakeRuntimeToken(jobID int64) string {
 
 func newJobSummaryRC(t *testing.T, transport summaryTransport) *RunContext {
 	t.Helper()
-	const runtimeURL = "https://runtime.example"
 	rc := makeTestRC(t, "{}")
 	rc.JobContainer = &container.HostEnvironment{ActPath: t.TempDir()}
-	rc.Config.GitHubInstance, rc.Config.InstanceTransport = runtimeURL, transport
-	rc.Env["GITEA_ACTIONS_CAPABILITIES"] = "job-summary"
-	rc.Env["ACTIONS_RUNTIME_URL"] = runtimeURL
-	rc.Env["ACTIONS_RUNTIME_TOKEN"] = fakeRuntimeToken(34)
-	rc.Env["GITEA_RUN_ID"] = "12"
+	rc.Config.GitHubInstance, rc.Config.InstanceTransport = "https://runtime.example", transport
+	rc.Config.Env["GITEA_ACTIONS_CAPABILITIES"] = "job-summary"
+	rc.Config.Env["ACTIONS_RUNTIME_URL"] = rc.Config.GitHubInstance
+	rc.Config.Env["ACTIONS_RUNTIME_TOKEN"] = fakeRuntimeToken(34)
+	rc.Config.Env["GITEA_RUN_ID"] = "12"
 	return rc
 }
 
@@ -619,22 +639,20 @@ func TestStepSummaryRetriesWithinPhaseTimeout(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		start := time.Now()
 		var attempts []string
-		started := make(chan struct{})
 		var finished time.Time
 		rc := newJobSummaryRC(t, func(request *http.Request) (*http.Response, error) {
 			defer request.Body.Close()
+			assert.Equal(t, "Bearer "+fakeRuntimeToken(56), request.Header.Get("Authorization"))
 			body, err := io.ReadAll(request.Body)
 			if err != nil {
 				return nil, err
 			}
 			attempts = append(attempts, string(body))
-			if len(attempts) == 1 {
-				close(started)
-			}
 			<-request.Context().Done()
 			finished = time.Now()
 			return nil, request.Context().Err()
 		})
+		rc.runtimeToken = fakeRuntimeToken(56)
 		summaryPath := container.JoinPath(rc.JobContainer.GetActPath(), "summary.md")
 		steps := []*model.Step{{ID: "first"}, {ID: "second"}}
 		job := &jobInfoMock{}
@@ -648,7 +666,6 @@ func TestStepSummaryRetriesWithinPhaseTimeout(t *testing.T) {
 		step.On("main").Return(func(ctx context.Context) error {
 			require.NoError(t, os.WriteFile(summaryPath, []byte(steps[rc.CurrentStepIndex].ID), 0o600))
 			processStepSummary(ctx, rc, summaryPath)
-			<-started
 			assert.Zero(t, time.Since(start))
 			return nil
 		})
@@ -666,8 +683,12 @@ func TestStepSummaryRetriesWithinPhaseTimeout(t *testing.T) {
 func TestStepSummaryUploadsAfterEachOuterPhase(t *testing.T) {
 	type upload struct{ path, body string }
 	var got []upload
+	release := make(chan struct{})
+	maxPendingSummaryUploads = 4
+	t.Cleanup(func() { maxPendingSummaryUploads = 64 })
 	rc := newJobSummaryRC(t, func(r *http.Request) (*http.Response, error) {
 		defer r.Body.Close()
+		<-release
 		assert.Equal(t, http.MethodPut, r.Method)
 		assert.Equal(t, "Bearer "+fakeRuntimeToken(34), r.Header.Get("Authorization"))
 		assert.Equal(t, "text/markdown; charset=utf-8", r.Header.Get("Content-Type"))
@@ -716,11 +737,17 @@ func TestStepSummaryUploadsAfterEachOuterPhase(t *testing.T) {
 		return postCtx.Err()
 	})(postCtx), context.Canceled)
 
+	rc.CurrentStepIndex = 3
+	processStepSummary(postCtx, rc, outer.env["GITHUB_STEP_SUMMARY"])
+	close(release)
+	processStepSummary(ctx, rc, outer.env["GITHUB_STEP_SUMMARY"])
+	assert.Len(t, rc.summaryUploads.steps, 4)
+
 	for key, invalid := range map[string]string{"GITEA_ACTIONS_CAPABILITIES": "not-job-summary,job-summary-v2", "ACTIONS_RUNTIME_TOKEN": "not-a-jwt"} {
-		saved := rc.Env[key]
-		rc.Env[key] = invalid
+		saved := rc.Config.Env[key]
+		rc.Config.Env[key] = invalid
 		processStepSummary(ctx, rc, outer.env["GITHUB_STEP_SUMMARY"])
-		rc.Env[key] = saved
+		rc.Config.Env[key] = saved
 	}
 	rc.summaryUploads.wait(ctx)
 	const base = "/_apis/pipelines/workflows/12/jobs/34/steps/"
@@ -729,6 +756,7 @@ func TestStepSummaryUploadsAfterEachOuterPhase(t *testing.T) {
 		{base + "0/summary", "first"},
 		{base + "1/summary", "pre *** main"},
 		{base + "1/summary", "post ***"},
+		{base + "3/summary", "post ***"},
 	}, got)
 }
 
@@ -848,7 +876,7 @@ func makeTestRC(t *testing.T, jobYAML string) *RunContext {
 }
 
 func TestApplyJobTimeout(t *testing.T) {
-	for input, want := range map[string]time.Duration{"": 0, "5": 5 * time.Minute, "0": 0} {
+	for input, want := range map[string]time.Duration{"": 0, "5": 5 * time.Minute, "0": 0, "153722868": math.MaxInt64 / time.Minute * time.Minute} {
 		synctest.Test(t, func(t *testing.T) {
 			rc := makeTestRC(t, "runs-on: ubuntu-latest")
 			rc.Run.Job().TimeoutMinutes = input
@@ -860,6 +888,8 @@ func TestApplyJobTimeout(t *testing.T) {
 			require.Equal(t, want > 0, ok)
 			if ok {
 				assert.Equal(t, want, time.Until(deadline))
+			}
+			if want == 5*time.Minute {
 				<-ctx.Done()
 				reportStepError(ctx, rc, ctx.Err())
 				rc.markJobInterrupted(ctx)

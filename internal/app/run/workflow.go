@@ -25,6 +25,9 @@ func generateWorkflow(task *runnerv1.Task) (*model.Workflow, string, error) {
 		return nil, "", fmt.Errorf("multiple jobs found: %v", jobIDs)
 	}
 	jobID := jobIDs[0]
+	if workflow.Jobs[jobID] == nil {
+		return nil, "", fmt.Errorf("job %q has no body", jobID)
+	}
 
 	rawNeeds := yaml.Node{
 		Kind:    yaml.SequenceNode,

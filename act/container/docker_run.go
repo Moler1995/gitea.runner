@@ -171,7 +171,11 @@ func (cr *containerReference) SeedVolume(volume, prefix, marker string, write fu
 			return fmt.Errorf("failed to create volume seed container: %w", err)
 		}
 		helper := &containerReference{cli: cr.cli, id: created.ID}
-		defer func() { err = errors.Join(err, helper.remove()(context.WithoutCancel(ctx))) }()
+		defer func() {
+			cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Minute)
+			defer cancel()
+			err = errors.Join(err, helper.remove()(cleanupCtx))
+		}()
 		if _, err := cr.cli.ContainerStatPath(ctx, helper.id, client.ContainerStatPathOptions{Path: seedPath + "/" + marker}); err == nil {
 			return nil
 		}
@@ -630,25 +634,22 @@ func (input *NewContainerInput) allOptions() string {
 
 func (cr *containerReference) mergeContainerConfigs(ctx context.Context, config *container.Config, hostConfig *container.HostConfig) error {
 	logger := common.Logger(ctx)
-	options := cr.input.allOptions()
-
-	if options == "" {
+	if cr.input.allOptions() == "" {
 		return nil
 	}
 
-	// For Gitea, checked here because the parse below is what would read those files
-	if err := rejectHostReadingOptions(cr.input.WorkflowOptions); err != nil {
-		return err
-	}
-
 	// parse configuration from CLI container.options
-	flags, copts, cf, err := parseContainerOptions(options)
+	flags, copts, cf, err := parseContainerOptions(cr.input.RunnerOptions)
 	if err != nil {
+		return invalidRunnerOptions(err)
+	}
+	runner := *copts
+	// For Gitea, checked here because the parse below is what would read those files
+	if err := applyWorkflowOptions(flags, &runner, cr.input.WorkflowOptions, hostConfig.Privileged, logger); err != nil {
 		return err
 	}
-
 	if err := cf.validate(); err != nil {
-		return fmt.Errorf("cannot process container options: '%s': '%w'", options, err)
+		return err
 	}
 
 	if len(copts.netMode.Value()) == 0 {
@@ -665,40 +666,40 @@ func (cr *containerReference) mergeContainerConfigs(ctx context.Context, config 
 	}
 
 	serverOS := cr.targetOS(ctx)
+	copts.memory = cappedLimit(copts.memory, runner.memory)
+	swapCeiling := runner.memorySwap
+	if swapCeiling == 0 && copts.memorySwap != 0 {
+		swapCeiling = 2 * opts.MemSwapBytes(runner.memory) // docker's default when only memory is limited
+	}
+	copts.memorySwap = cappedLimit(copts.memorySwap, swapCeiling)
+	copts.pidsLimit = cappedLimit(copts.pidsLimit, runner.pidsLimit)
+	copts.cpus = cappedLimit(copts.cpus, runner.cpus)
 	containerConfig, err := parse(flags, copts, serverOS)
 	if err != nil {
-		return fmt.Errorf("cannot process container options: '%s': '%w'", options, err)
+		return fmt.Errorf("cannot process container options: %w", err)
 	}
 	// workflow aliases join the runner's own, deduped so a re-create cannot grow the input
 	for _, endpoint := range containerConfig.NetworkingConfig.EndpointsConfig {
-		for _, alias := range endpoint.Aliases {
-			if !slices.Contains(cr.input.NetworkAliases, alias) {
-				cr.input.NetworkAliases = append(cr.input.NetworkAliases, alias)
-			}
-		}
+		cr.input.NetworkAliases = common.AppendUnique(cr.input.NetworkAliases, endpoint.Aliases)
 	}
 
 	// For Gitea, forcing --privileged off is not enough, other options reach the host too
-	if !hostConfig.Privileged {
-		trusted, err := parseOptionsHostConfig(cr.input.RunnerOptions, serverOS)
+	if !hostConfig.Privileged && cr.input.WorkflowOptions != "" {
+		trusted, err := cr.input.parseOptionsHostConfig(serverOS)
 		if err != nil {
-			return err
+			return invalidRunnerOptions(err)
 		}
 		sanitizeOptionsHostConfig(logger, containerConfig.HostConfig, trusted)
 	}
 
-	logger.Debugf("Custom container.Config from options ==> %+v", containerConfig.Config)
-
 	overlay(reflect.ValueOf(config).Elem(), reflect.ValueOf(containerConfig.Config).Elem(), true)
-	logger.Debugf("Merged container.Config ==> %+v", config)
-
-	logger.Debugf("Custom container.HostConfig from options ==> %+v", containerConfig.HostConfig)
 
 	cr.sanitizeConfig(ctx, containerConfig.HostConfig) // a dropped volume must not displace the runner's own
 	overlayVolumes(hostConfig, containerConfig.HostConfig)
 	binds := hostConfig.Binds
 	mounts := hostConfig.Mounts
 	networkMode := hostConfig.NetworkMode
+	containerConfig.HostConfig.CapDrop = common.AppendUnique(containerConfig.HostConfig.CapDrop, hostConfig.CapDrop)
 	overlay(reflect.ValueOf(hostConfig).Elem(), reflect.ValueOf(containerConfig.HostConfig).Elem(), false)
 	hostConfig.Binds = binds
 	hostConfig.Mounts = mounts
@@ -719,8 +720,6 @@ func (cr *containerReference) mergeContainerConfigs(ctx context.Context, config 
 		logger.Warn("--entrypoint in the options will be ignored.")
 	}
 	hostConfig.NetworkMode = networkMode
-	logger.Debugf("Merged container.HostConfig ==> %+v", hostConfig)
-
 	return nil
 }
 
@@ -912,13 +911,12 @@ func (cr *containerReference) tryReadID(opt string, cbk func(id int)) common.Exe
 		defer resp.Close()
 		defer context.AfterFunc(ctx, resp.Close)()
 
-		sid, err := resp.Reader.ReadString('\n')
+		sid, err := resp.Reader.ReadSlice('\n')
 		if err != nil {
 			return nil
 		}
-		exp := regexp.MustCompile(`\d+\n`)
-		found := exp.FindString(sid)
-		id, err := strconv.ParseInt(strings.TrimSpace(found), 10, 32)
+		found := regexp.MustCompile(`\d+\n`).Find(sid)
+		id, err := strconv.ParseInt(string(bytes.TrimSpace(found)), 10, 32)
 		if err != nil {
 			return nil
 		}
@@ -941,6 +939,9 @@ func (cr *containerReference) waitForCommand(ctx context.Context, resp client.Hi
 
 	select {
 	case <-ctx.Done():
+		drainCtx, cancel := context.WithTimeout(context.Background(), DrainGracePeriod)
+		defer cancel()
+		defer context.AfterFunc(drainCtx, resp.Close)() // unblocks a CTRL+C write the container never reads
 		// send ctrl + c
 		_, err := resp.Conn.Write([]byte{3})
 		if err != nil {
@@ -956,7 +957,7 @@ func (cr *containerReference) waitForCommand(ctx context.Context, resp client.Hi
 			if err != nil {
 				logger.Debugf("Failed to drain command output after cancellation: %v", err)
 			}
-		case <-time.After(DrainGracePeriod):
+		case <-drainCtx.Done():
 			logger.Warn("Timed out draining command output after cancellation")
 		}
 
@@ -1167,14 +1168,17 @@ func resetOption[T any](logger *logging.Logger, option string, field *T, trusted
 
 // parseOptionsHostConfig parses one options string on its own, to see what it alone asks for.
 // Even "" goes through the parser, or its empty slices and maps would differ from a real parse.
-func parseOptionsHostConfig(options, serverOS string) (*container.HostConfig, error) {
-	flags, copts, _, err := parseContainerOptions(options)
+func (input *NewContainerInput) parseOptionsHostConfig(serverOS string) (*container.HostConfig, error) {
+	flags, copts, _, err := parseContainerOptions(input.RunnerOptions)
+	if err == nil && len(copts.netMode.Value()) == 0 && input.NetworkMode != "" {
+		err = copts.netMode.Set(input.NetworkMode)
+	}
 	if err != nil {
 		return nil, err
 	}
 	containerConfig, err := parse(flags, copts, serverOS)
 	if err != nil {
-		return nil, fmt.Errorf("cannot process container options: '%s': '%w'", options, err)
+		return nil, err
 	}
 	return containerConfig.HostConfig, nil
 }

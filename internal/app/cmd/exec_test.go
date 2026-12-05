@@ -5,12 +5,13 @@ package cmd
 
 import (
 	"bytes"
+	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
-	"gitea.com/gitea/runner/act/artifactcache"
 	"gitea.com/gitea/runner/act/runner"
 	"gitea.com/gitea/runner/internal/pkg/config"
 
@@ -126,8 +127,13 @@ func TestExecuteArgsEventJSON(t *testing.T) {
 	}
 
 	args := &executeArgs{inputs: []string{"flag=val"}}
-	config, err := args.runnerConfig("workflow_dispatch", nil, nil, 0, false)
+	t.Setenv("Http_Proxy", "http://user:ambient@proxy.test")
+	env := map[string]string{"HTTP_PROXY": "http://user:one%40two@proxy.test", "Https_Proxy": "user:three@proxy.test:8080"}
+	config, err := args.runnerConfig("workflow_dispatch", env, nil, 0, false)
 	require.NoError(t, err)
+	for _, mask := range []string{"ambient", "one@two", "one%40two", "three"} {
+		require.True(t, slices.Contains(config.ExtraMasks, mask), "missing proxy mask")
+	}
 	require.JSONEq(t, `{"inputs": {"flag": "val"}}`, config.EventJSON)
 	require.Equal(t, "workflow_dispatch", config.EventName) // the inputs context stays empty without it
 }
@@ -169,6 +175,30 @@ func TestReadEnvs(t *testing.T) {
 	missing := map[string]string{}
 	require.False(t, readEnvs(filepath.Join(dir, "does-not-exist"), missing))
 	require.Empty(t, missing)
+}
+
+func TestExecCacheRepo(t *testing.T) {
+	checkout, clone := t.TempDir(), t.TempDir()
+	require.Equal(t, checkout, execCacheRepo(t.Context(), checkout))
+	for _, dir := range []string{checkout, clone} {
+		for _, name := range []string{"objects", "refs"} {
+			require.NoError(t, os.MkdirAll(filepath.Join(dir, ".git", name), 0o755))
+		}
+		require.NoError(t, os.WriteFile(filepath.Join(dir, ".git", "HEAD"), []byte("ref: refs/heads/main\n"), 0o600))
+	}
+	withOrigin := func(dir, origin string) string {
+		require.NoError(t, os.WriteFile(filepath.Join(dir, ".git", "config"), []byte("[remote \"origin\"]\nurl = "+origin+"\n"), 0o600))
+		return execCacheRepo(t.Context(), dir)
+	}
+	main := withOrigin(checkout, "https://example.test/team/repo")
+	require.NotEqual(t, checkout, main)
+
+	t.Setenv("GIT_DIR", filepath.Join(checkout, ".git"))
+	require.Equal(t, main, withOrigin(clone, "https://user@example.test/team/repo"))
+	require.Equal(t, withOrigin(clone, "user@example.test:team/repo"), withOrigin(clone, "other@example.test:team/repo"))
+	require.NotEqual(t, main, withOrigin(clone, "https://other.test/team/repo"))
+	require.NoError(t, os.Remove(filepath.Join(clone, ".git", "config")))
+	require.Contains(t, filepath.ToSlash(execCacheRepo(t.Context(), clone)), filepath.Base(clone)+"/.git")
 }
 
 func TestRunExecListUsesJobEventAndAllPlans(t *testing.T) {
@@ -213,10 +243,23 @@ func TestPrintListReportsDuplicateJobIDs(t *testing.T) {
 	require.Contains(t, out.String(), "Build A")
 	require.Contains(t, out.String(), "Build B")
 	require.Contains(t, out.String(), "Detected multiple jobs with the same job name")
+	plan.Stages = append(plan.Stages, plan.Stages[0])
+	require.Equal(t, []*model.Workflow{workflowA, workflowB}, planWorkflows(plan))
 }
 
 func TestLoadExecCmdDefinesExpectedFlags(t *testing.T) {
 	cmd := loadExecCmd(t.Context())
+	t.Setenv("DOCKER_HOST", "unix://socket")
+	t.Chdir(t.TempDir())
+	require.Equal(t, "-", defaultExecSocket("socket"))
+	listener, err := net.Listen("unix", "socket")
+	require.NoError(t, err)
+	defer listener.Close()
+	require.Equal(t, "socket", defaultExecSocket("socket"))
+	for _, host := range []string{"tcp://daemon:2375", "unix:///another.sock"} {
+		t.Setenv("DOCKER_HOST", host)
+		require.Equal(t, "/daemon/socket", defaultExecSocket("/daemon/socket"))
+	}
 
 	for _, name := range []string{
 		"list",
@@ -283,17 +326,15 @@ func workflowForList(name, file, event, jobID, jobName string) *model.Workflow {
 }
 
 func TestExecuteArgsLoadEnvsResultsOrigin(t *testing.T) {
-	t.Setenv("ACTIONS_RESULTS_URL", "") // the default is only supplied when nothing else does
-	handler, err := artifactcache.StartHandler(artifactcache.Options{Dir: t.TempDir(), OutboundIP: "127.0.0.1"})
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = handler.Close() })
-	args := &executeArgs{cacheHandler: handler}
-
-	envs := args.LoadEnvs()
-	assert.Equal(t, handler.ExternalURL(), envs["ACTIONS_RESULTS_URL"],
-		"the v2 flag is advertised, so something has to serve that origin")
+	t.Setenv("ACTIONS_RESULTS_URL", "https://parent.invalid")
+	envfile := filepath.Join(t.TempDir(), ".env")
+	require.NoError(t, os.WriteFile(envfile, []byte("ACTIONS_RESULTS_URL=https://file.example\nACTIONS_RUNTIME_TOKEN=file-token\nGITHUB_RUN_ID=17\n"), 0o600))
+	args := &executeArgs{envfile: envfile, envs: []string{"ACTIONS_RESULTS_URL=https://cli.example", "ACTIONS_RUNTIME_URL=https://runtime.example/"}}
+	envs := args.LoadEnvs("http://cache")
+	assert.Equal(t, "https://cli.example", envs["ACTIONS_RESULTS_URL"])
+	assert.Equal(t, "https://runtime.example/", envs["ACTIONS_RUNTIME_URL"])
+	assert.Equal(t, "file-token", envs["ACTIONS_RUNTIME_TOKEN"])
+	assert.Equal(t, "17", envs["GITHUB_RUN_ID"])
+	assert.Equal(t, "http://cache/", envs["ACTIONS_CACHE_URL"])
 	assert.Equal(t, "true", envs[runner.CacheServiceV2Env])
-
-	args.envs = []string{"ACTIONS_RESULTS_URL=https://gitea.example"}
-	assert.Equal(t, "https://gitea.example", args.LoadEnvs()["ACTIONS_RESULTS_URL"], "a supplied origin wins")
 }

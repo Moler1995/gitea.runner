@@ -54,8 +54,8 @@ func (h *Handler) registerV2Routes(router *http.ServeMux) {
 // the upload.
 func (h *Handler) v2CreateCacheEntry(w http.ResponseWriter, r *http.Request) {
 	cred := credFromContext(r.Context())
-	req, err := decodeTwirpRequest[v2CreateRequest](r)
-	if err != nil {
+	var req v2CreateRequest
+	if err := json.UnmarshalRead(http.MaxBytesReader(w, r.Body, miB), &req); err != nil {
 		h.twirpError(w, r, "malformed", err)
 		return
 	}
@@ -83,12 +83,11 @@ func (h *Handler) v2CreateCacheEntry(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// A second live reservation is finalized by whichever job calls last, against the other's upload.
 	owner := hashedToken(bearerToken(r))
 	if pending, err := findExactCache(db, cred, req.Key, req.Version, false); err != nil {
 		h.twirpError(w, r, twirpInternal, err)
 		return
-	} else if pending != nil && pending.UsedAt > time.Now().Add(-uploadStallTimeout).Unix() {
+	} else if pending != nil && !h.discardStalled(db, pending) {
 		if pending.Owner != owner {
 			h.twirpNotOK(w, r)
 			return
@@ -139,19 +138,15 @@ func (h *Handler) v2FinalizeCacheEntryUpload(w http.ResponseWriter, r *http.Requ
 	}
 	defer db.Close()
 
-	cache, err := findExactCache(db, cred, req.Key, req.Version, false)
-	if err == nil && cache != nil && cache.Owner != hashedToken(bearerToken(r)) {
-		cache = nil // not the reservation this job made, so not this job's to commit
-	}
+	cache, err := findExactCache(db, cred, req.Key, req.Version, true) // A retry whose first response was lost finds the entry already committed.
 	if err == nil && cache == nil {
-		// A retry whose first response was lost finds the entry already committed.
-		cache, err = findExactCache(db, cred, req.Key, req.Version, true)
+		cache, err = findExactCache(db, cred, req.Key, req.Version, false)
 	}
 	if err != nil {
 		h.twirpError(w, r, twirpInternal, err)
 		return
 	}
-	if cache == nil {
+	if cache == nil || cache.Owner != hashedToken(bearerToken(r)) {
 		h.twirpNotOK(w, r)
 		return
 	}
@@ -186,9 +181,8 @@ func (h *Handler) v2GetCacheEntryDownloadURL(w http.ResponseWriter, r *http.Requ
 		h.twirpError(w, r, twirpInternal, err)
 		return
 	}
-	defer db.Close()
-
 	cache, err := h.lookupCache(db, cred, req.keys(), req.Version)
+	db.Close()
 	if err != nil {
 		h.twirpError(w, r, twirpInternal, err)
 		return
@@ -250,8 +244,6 @@ func (h *Handler) v2UploadBlob(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusCreated)
 }
 
-// twirpNotOK is the negative answer all three endpoints share: no such entry to restore, no
-// reservation to finalize, or an entry that already exists and need not be uploaded again.
 func (h *Handler) twirpNotOK(w http.ResponseWriter, r *http.Request) {
 	h.responseJSON(w, r, http.StatusOK, map[string]any{"ok": false})
 }

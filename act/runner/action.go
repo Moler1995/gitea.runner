@@ -26,8 +26,6 @@ import (
 	"gitea.com/gitea/runner/act/common/git"
 	"gitea.com/gitea/runner/act/container"
 
-	_ "embed"
-
 	"gitea.dev/actionslib/pkg/expreval"
 	"gitea.dev/actionslib/pkg/exprparser"
 	"gitea.dev/actionslib/pkg/model"
@@ -42,16 +40,13 @@ type actionStep interface {
 	getCompositeSteps() *compositeSteps
 }
 
-type readAction func(ctx context.Context, step *model.Step, actionDir, actionPath string, readFile actionYamlReader, writeFile fileWriter) (*model.Action, error)
+type readAction func(ctx context.Context, step *model.Step, actionDir, actionPath string, readFile actionYamlReader) (*model.Action, error)
 
 type actionYamlReader func(filename string) (io.Reader, io.Closer, error)
 
-type fileWriter func(filename string, data []byte, perm fs.FileMode) error
-
 type runAction func(step actionStep) common.Executor
 
-//go:embed res/trampoline.js
-var trampoline string
+const maxActionManifestSize = 10 << 20
 
 var (
 	ContainerImageExistsLocally     = container.ImageExistsLocally
@@ -60,24 +55,22 @@ var (
 	inputEnvPattern                 = regexp.MustCompile("[^A-Z0-9-]")
 )
 
-func readActionImpl(ctx context.Context, step *model.Step, actionDir, actionPath string, readFile actionYamlReader, writeFile fileWriter) (*model.Action, error) {
-	var readErrors []error
+func readActionImpl(ctx context.Context, step *model.Step, actionDir, actionPath string, readFile actionYamlReader) (*model.Action, error) {
 	for _, filename := range []string{"action.yml", "action.yaml", "Dockerfile", "dockerfile"} {
-		manifest := strings.HasPrefix(filename, "action.")
 		reader, closer, err := readFile(filename)
 		if err != nil {
-			readErrors = append(readErrors, fmt.Errorf("failed to read '%s' from action '%s' with path '%s' of step %w", filename, step.String(), actionPath, err))
-			if os.IsNotExist(err) {
+			if errors.Is(err, fs.ErrNotExist) {
 				continue
 			}
-			if manifest {
-				return nil, errors.Join(readErrors...)
-			}
-			break
+			return nil, fmt.Errorf("failed to read %s for action %q: %w", filename, step, err)
 		}
 		defer closer.Close()
-		if manifest {
-			action, err := model.ReadAction(reader)
+		if strings.HasPrefix(filename, "action.") {
+			limited := &io.LimitedReader{R: reader, N: maxActionManifestSize + 1}
+			action, err := model.ReadAction(limited)
+			if limited.N == 0 {
+				err = fmt.Errorf("larger than %d bytes", maxActionManifestSize)
+			}
 			if err != nil {
 				return nil, &fs.PathError{Op: "Failed to load", Path: filepath.Join(actionDir, actionPath, filename), Err: err}
 			}
@@ -87,23 +80,7 @@ func readActionImpl(ctx context.Context, step *model.Step, actionDir, actionPath
 		common.Logger(ctx).Debugf("Using synthetic action %v for %s", action, filename)
 		return action, nil
 	}
-	if val, ok := step.With["args"]; ok {
-		if err := writeFile(filepath.Join(actionDir, actionPath, "trampoline.js"), []byte(trampoline), 0o644); err != nil {
-			return nil, err
-		}
-		action := &model.Action{
-			Name: "(Synthetic)",
-			Inputs: map[string]model.Input{
-				"args":    {},
-				"cwd":     {Description: "(Actual working directory)", Default: filepath.Join(actionDir, actionPath)},
-				"command": {Description: "(Actual program)", Default: val},
-			},
-			Runs: model.ActionRuns{Using: model.ActionRunsUsingNode12, Main: "trampoline.js"},
-		}
-		common.Logger(ctx).Debugf("Using synthetic action %v", action)
-		return action, nil
-	}
-	return nil, errors.Join(readErrors...)
+	return nil, fmt.Errorf("can't find 'action.yml', 'action.yaml' or 'Dockerfile' for action %q: %w", step.Uses, fs.ErrNotExist)
 }
 
 func maybeCopyToActionDir(ctx context.Context, step actionStep, actionDir, actionPath, containerActionDir string) error {
@@ -134,7 +111,7 @@ func maybeCopyToActionDir(ctx context.Context, step actionStep, actionDir, actio
 	if rc.Config.NoActionPatch {
 		return nil
 	}
-	patched := patchedScripts(ctx, actionDir, actionScriptPaths(actionDir, filepath.Join(actionDir, actionPath), step.getActionModel()))
+	patched := patchedScripts(ctx, actionDir, actionScriptPaths(actionDir, filepath.Join(actionDir, actionPath), step.getActionModel()), maxPatchedActionSize)
 	if len(patched) == 0 {
 		return nil
 	}
@@ -303,10 +280,11 @@ func execAsDocker(ctx context.Context, step actionStep, stage stepStage, inputs 
 		common.Logger(ctx).Debugf("image '%s' for architecture '%s' already exists", image, platform)
 		return rc.runStepContainer(ctx, stepContainer, nil, false)
 	}
+	dockerfile := action.Runs.Image
 	if isRemote {
-		buildDir = path.Join(remote.actionDir, remote.remoteAction.Path)
+		buildDir, dockerfile = remote.actionDir, filepath.Join(remote.remoteAction.Path, dockerfile)
 	}
-	contextDir, filename := filepath.Split(filepath.Join(buildDir, action.Runs.Image))
+	contextDir, filename := filepath.Split(filepath.Join(buildDir, dockerfile))
 	common.Logger(ctx).Debugf("image '%s' for architecture '%s' will be built from context '%s'", image, platform, contextDir)
 	buildImage := common.Executor(func(ctx context.Context) error {
 		input := container.NewDockerBuildExecutorInput{
@@ -323,6 +301,11 @@ func execAsDocker(ctx context.Context, step actionStep, stage stepStage, inputs 
 				return err
 			}
 			defer unlock()
+			file, err := os.OpenInRoot(remote.actionDir, dockerfile) // a link in the action must not make runner files the build context
+			if err != nil {
+				return err
+			}
+			file.Close()
 		} else {
 			input.Dockerignore, _ = readSingleFileFromContainerArchive(ctx, rc.JobContainer, contextDir+"/.dockerignore", 1<<20)
 			buildContext, err := rc.JobContainer.GetContainerArchive(ctx, contextDir+"/.")

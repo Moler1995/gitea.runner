@@ -50,7 +50,7 @@ cpu.out
 /.git/logs
 /.git/rr-cache
 /.env
-/.runner
+**/.runner
 /.runner.lock
 /config.yaml
 /Dockerfile

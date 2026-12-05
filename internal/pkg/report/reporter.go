@@ -14,6 +14,7 @@ import (
 	"sync"
 	"time"
 
+	"gitea.com/gitea/runner/act/common"
 	"gitea.com/gitea/runner/act/common/logging"
 	"gitea.com/gitea/runner/act/runner"
 	"gitea.com/gitea/runner/internal/pkg/client"
@@ -167,6 +168,9 @@ func (r *Reporter) ResetSteps(steps []*model.Step) {
 	setup.LogLength = int64(r.logOffset + len(r.logRows)) // the runner's own lines logged before the job was parsed
 	r.currentReportedStep = setup
 	for i, step := range steps {
+		if step == nil {
+			continue
+		}
 		r.addReportedStep(len(r.state.ReportedSteps), runnerv1.StepStage_STEP_STAGE_MAIN, i, r.mask(model.StepDisplayName(step, "")))
 	}
 	r.addReportedStep(len(r.state.ReportedSteps), runnerv1.StepStage_STEP_STAGE_CLEANUP, 0, "Complete job")
@@ -199,7 +203,7 @@ func (r *Reporter) reportedStepOf(entry logging.Record) (*runnerv1.StepState, bo
 	if stage == runner.StageComplete {
 		return r.reportedSteps[reportedStepKey{stage: runnerv1.StepStage_STEP_STAGE_CLEANUP}], false
 	}
-	if !ok || number < 0 || number >= len(r.stepModels) {
+	if !ok || number < 0 || number >= len(r.stepModels) || r.stepModels[number] == nil {
 		return r.currentReportedStep, false
 	}
 	var key reportedStepKey
@@ -503,6 +507,18 @@ func (r *Reporter) StopHeartbeats() {
 
 func (r *Reporter) runDaemonLoop() {
 	defer close(r.daemon)
+	var err error
+	defer func() {
+		if err != nil {
+			r.stateMu.Lock()
+			r.serverEndErr, r.state.Result = err, runnerv1.Result_RESULT_FAILURE
+			r.stateMu.Unlock()
+			if r.cancel != nil {
+				r.cancel(err)
+			}
+		}
+	}()
+	defer common.RecoverPanic(&err)
 
 	logTicker := time.NewTicker(r.logReportInterval)
 	stateTicker := time.NewTicker(r.stateReportInterval)
@@ -696,7 +712,8 @@ func (r *Reporter) Close(runErr error) error {
 
 // flushFinal retries fn on a detached, bounded context so a cancelled r.ctx
 // does not abort the final flush. Each call gets its own fresh budget.
-func (r *Reporter) flushFinal(fn func() error) error {
+func (r *Reporter) flushFinal(fn func() error) (err error) {
+	defer common.RecoverPanic(&err)
 	ctx, cancel := context.WithTimeout(context.Background(), 3*r.effectiveCloseTimeout())
 	defer cancel()
 	var errs []error

@@ -19,6 +19,15 @@ import (
 	"golang.org/x/text/transform"
 )
 
+func CommandFileHeader(reader *tar.Reader, name string) error {
+	const maxCommandFileSize = 256 << 20
+	header, err := reader.Next()
+	if err == nil && header.Size > maxCommandFileSize {
+		return fmt.Errorf("%s is larger than %d bytes", name, maxCommandFileSize)
+	}
+	return err
+}
+
 // parseEnvFile reads a GITHUB_ENV style file, splitting lines like GitHub's runner on Windows or elsewhere.
 func parseEnvFile(e Container, srcPath string, env *map[string]string, windows bool) common.Executor {
 	return ParseEnvFile(e, srcPath, func(name, value string) {
@@ -34,8 +43,7 @@ func ParseEnvFile(e Container, srcPath string, setEnv func(name, value string), 
 		}
 		defer envTar.Close()
 		reader := tar.NewReader(envTar)
-		_, err = reader.Next()
-		if err != nil && err != io.EOF {
+		if err := CommandFileHeader(reader, srcPath); err != nil && err != io.EOF {
 			return err
 		}
 		// Decode by BOM: Windows PowerShell 5.1 redirection writes UTF-16, and some

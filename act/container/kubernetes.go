@@ -443,13 +443,18 @@ func (c *kubernetesContainer) Start(_ bool) common.Executor {
 	}
 }
 
+const kubeOutputLimit = 1 << 20
+
 // probe retries exec while it fails short of the container, as a new node runs pods before its kubelet has a serving certificate.
 func (p *KubernetesPod) probe(ctx context.Context, container string) (string, error) {
 	var failure string
 	deadline := time.Now().Add(time.Minute)
 	for delay := 100 * time.Millisecond; ; delay = min(2*delay, 2*time.Second) {
-		var stdout bytes.Buffer
+		stdout := common.BoundedBuffer{Limit: kubeOutputLimit}
 		err := p.client.exec(ctx, p.name, container, []string{"sh", "-c", `printf '%s\0%s\0%s\0%s\0%s' "$(uname -m)" "$(command -v gzip >/dev/null && echo gzip)" "$PATH" "${ImageOS-}" "$(cat /etc/os-release 2>/dev/null || cat /usr/lib/os-release 2>/dev/null)"`}, nil, &stdout, io.Discard)
+		if err == nil && stdout.Overflowed {
+			return "", errors.New("image metadata is larger than 1 MiB")
+		}
 		var exitErr ExitCodeError
 		var apiErr *apiError
 		if err == nil || ctx.Err() != nil || errors.As(err, &exitErr) || time.Now().After(deadline) ||
@@ -509,7 +514,7 @@ func (c *kubernetesContainer) extract(ctx context.Context, destPath string, comp
 	if compress && c.pod.transferHelper != "" {
 		request, done := c.pod.transfer.offer(c.pod.ips, writeGz)
 		stdin, _ := json.Marshal(request)
-		var stderr bytes.Buffer
+		stderr := common.BoundedBuffer{Limit: kubeOutputLimit}
 		err := c.pod.client.exec(ctx, c.pod.name, c.name, []string{c.pod.transferHelper, KubernetesTransferCommand, "fetch", destPath}, bytes.NewReader(stdin), io.Discard, &stderr)
 		taken, writeErr := done()
 		if err == nil || ctx.Err() != nil {
@@ -535,7 +540,7 @@ func (c *kubernetesContainer) extract(ctx context.Context, destPath string, comp
 	if compress {
 		script = `mkdir -p "$1" && gzip -dc | tar -xf - -C "$1"` // gzip -dc rather than tar -z, which GNU tar runs gzip for anyway
 	}
-	var stderr bytes.Buffer
+	stderr := common.BoundedBuffer{Limit: kubeOutputLimit}
 	if err := c.pod.client.exec(ctx, c.pod.name, c.name, []string{"sh", "-c", script, "sh", destPath}, reader, io.Discard, &stderr); err != nil {
 		return fmt.Errorf("extract to %s: %w: %s", destPath, err, strings.TrimSpace(stderr.String()))
 	}
@@ -596,7 +601,7 @@ func (c *kubernetesContainer) CopyDir(destPath, srcPath string, useGitIgnore, sk
 func (c *kubernetesContainer) GetContainerArchive(ctx context.Context, srcPath string) (io.ReadCloser, error) {
 	reader, writer := io.Pipe()
 	go func() {
-		var stderr bytes.Buffer
+		stderr := common.BoundedBuffer{Limit: kubeOutputLimit}
 		err := c.pod.client.exec(ctx, c.pod.name, c.name, []string{"sh", "-c", `test -e "$1" -o -L "$1" && exec tar -cf - -C "$2" "$3"`, "sh", srcPath, path.Dir(srcPath), path.Base(srcPath)}, nil, writer, &stderr)
 		if err != nil {
 			err = fmt.Errorf("archive %s: %w: %s", srcPath, err, strings.TrimSpace(stderr.String()))

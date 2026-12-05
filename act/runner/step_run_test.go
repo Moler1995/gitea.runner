@@ -10,6 +10,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strings"
 	"testing"
@@ -29,11 +30,6 @@ func (*shellContainerMock) ReplaceLogWriter(_, _ io.Writer) (io.Writer, io.Write
 
 func TestStepRun(t *testing.T) {
 	cm := &containerMock{}
-	fileEntry := &container.FileEntry{
-		Name: "workflow/1.sh",
-		Mode: 0o755,
-		Body: "\ncmd\n",
-	}
 
 	sr := &stepRun{
 		RunContext: &RunContext{
@@ -64,11 +60,13 @@ func TestStepRun(t *testing.T) {
 		"GITEA_ACTION_REPOSITORY": "forged/repo", "GITEA_ACTION_REF": "forged-ref",
 	}))
 
-	cm.On("Copy", "/var/run/act", []*container.FileEntry{fileEntry}).Return(noopExecutor)
-	cm.On("Exec", []string{"bash", "--noprofile", "--norc", "-e", "-o", "pipefail", "/var/run/act/workflow/1.sh"}, mock.AnythingOfType("map[string]string"), "", "workdir").Return(noopExecutor)
+	cm.On("Exec", mock.Anything, mock.AnythingOfType("map[string]string"), "", "workdir").Return(noopExecutor)
 
 	expectStepFileCommands(t, cm)
 	require.NoError(t, sr.main()(t.Context()))
+	name := "workflow/" + filepath.Base(sr.cmd[len(sr.cmd)-1])
+	cm.AssertCalled(t, "Copy", "/var/run/act", []*container.FileEntry{{Name: name, Mode: 0o755, Body: "\ncmd\n"}})
+	cm.AssertCalled(t, "Exec", []string{"bash", "--noprofile", "--norc", "-e", "-o", "pipefail", "/var/run/act/" + name}, mock.Anything, "", "workdir")
 	assert.Empty(t, sr.env["GITHUB_ACTION_REPOSITORY"])
 	assert.Empty(t, sr.env["GITHUB_ACTION_REF"])
 	assert.Empty(t, sr.env["GITEA_ACTION_REPOSITORY"])
@@ -258,11 +256,14 @@ func TestStepRunShellParity(t *testing.T) {
 			if test.wantExt == "" && test.hostOS != "windows" {
 				test.wantExt = ".sh"
 			}
-			assert.Equal(t, "workflow/1"+test.wantExt, name)
+			assert.Regexp(t, `^workflow/[0-9a-f-]{36}`+regexp.QuoteMeta(test.wantExt)+"$", name)
 			assert.Equal(t, cmp.Or(test.wantScript, "\necho hi\n"), script)
+			for i, arg := range test.wantCmd {
+				test.wantCmd[i] = strings.ReplaceAll(arg, "workflow/1"+test.wantExt, name)
+			}
 			assert.Equal(t, test.wantCmd, sr.cmd)
 			if test.wantCmdline != "" {
-				scriptPath := jobContainer.GetActPath() + "/workflow/1" + test.wantExt
+				scriptPath := jobContainer.GetActPath() + "/" + name
 				if test.shell == "pwsh" || test.shell == "powershell" {
 					scriptPath = strings.ReplaceAll(scriptPath, "'", "''")
 				}

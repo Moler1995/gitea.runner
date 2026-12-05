@@ -12,6 +12,13 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestKeyedCleanup(t *testing.T) {
+	var locks Keyed[string]
+	locks.Lock("cache")()
+	_, held := locks.mutexes.Load("cache")
+	require.False(t, held)
+}
+
 func TestTryLock(t *testing.T) {
 	runnerFile := filepath.Join(t.TempDir(), ".runner")
 

@@ -15,6 +15,7 @@ import (
 
 	"gitea.com/gitea/runner/act/common"
 
+	"gitea.dev/actionslib/pkg/exprparser"
 	"gitea.dev/actionslib/pkg/model"
 )
 
@@ -69,19 +70,6 @@ func newCompositeRunContext(ctx context.Context, parent *RunContext, step action
 	return compositerc
 }
 
-// appendUniqueMasks appends the masks from src to dst, skipping any mask that
-// is already present in dst. This prevents the parent RunContext's Masks slice
-// from growing exponentially when composite actions are nested or repeated,
-// since each composite RunContext is seeded with its parent's masks.
-func appendUniqueMasks(dst, src []string) []string {
-	for _, m := range src {
-		if !slices.Contains(dst, m) {
-			dst = append(dst, m)
-		}
-	}
-	return dst
-}
-
 func execAsComposite(ctx context.Context, step actionStep, inputs map[string]string) error {
 	compositeRC := step.getCompositeRunContext(ctx, inputs)
 	ctx = WithCompositeLogger(ctx, &compositeRC.Masks)
@@ -120,29 +108,51 @@ type compositeSteps struct {
 	post common.Executor
 }
 
+func invalidCompositeSteps(err error) *compositeSteps {
+	fail := common.NewErrorExecutor(err)
+	return &compositeSteps{pre: fail, main: fail, post: common.NewPipelineExecutor()}
+}
+
+func numberStep(step *model.Step, number int, ids []string) []string {
+	step.Number = number
+	if step.ID == "" {
+		step.ID = strconv.Itoa(number)
+		return ids
+	}
+	return append(ids, step.ID)
+}
+
+func checkStepIDs(ids []string) error {
+	slices.SortFunc(ids, exprparser.OrdinalIgnoreCaseCompare)
+	for i := 1; i < len(ids); i++ {
+		if exprparser.OrdinalIgnoreCaseEqual(ids[i-1], ids[i]) {
+			return fmt.Errorf("duplicate step ID %q", ids[i])
+		}
+	}
+	return nil
+}
+
 // Executor returns a pipeline executor for all the steps in the job
 func (rc *RunContext) compositeExecutor(action *model.Action) *compositeSteps {
+	const maxCompositeDepth = 100
+	for depth, parent := 1, rc.Parent; parent != nil; depth, parent = depth+1, parent.Parent {
+		if depth > maxCompositeDepth {
+			return invalidCompositeSteps(fmt.Errorf("composite action exceeds the maximum nesting depth of %d", maxCompositeDepth))
+		}
+	}
+
 	steps := make([]common.Executor, 0)
 	preSteps := make([]common.Executor, 0)
 	var postExecutor common.Executor
 
 	sf := &stepFactoryImpl{}
 
-	for i, step := range action.Runs.Steps {
-		if step.ID == "" {
-			step.ID = strconv.Itoa(i)
-		}
-		step.Number = i
-
-		// create a copy of the step, since this composite action could
-		// run multiple times and we might modify the instance
-		stepcopy := step
-
-		step, err := sf.newStep(&stepcopy, rc)
+	var ids []string
+	for i, stepModel := range action.Runs.Steps {
+		ids = numberStep(&stepModel, i, ids)
+		step, err := sf.newStep(&stepModel, rc)
 		if err != nil {
-			return &compositeSteps{
-				main: common.NewErrorExecutor(err),
-			}
+			return invalidCompositeSteps(err)
 		}
 
 		stepID := step.getStepModel().ID
@@ -158,6 +168,9 @@ func (rc *RunContext) compositeExecutor(action *model.Action) *compositeSteps {
 		postExecutor = stepPost
 	}
 
+	if err := checkStepIDs(ids); err != nil {
+		return invalidCompositeSteps(err)
+	}
 	steps = append(steps, common.JobError)
 	preSteps = append(preSteps, common.JobError)
 	return &compositeSteps{
@@ -174,8 +187,8 @@ func (rc *RunContext) compositeExecutor(action *model.Action) *compositeSteps {
 func (rc *RunContext) newCompositeCommandExecutor(executor common.Executor) common.Executor {
 	return func(ctx context.Context) error {
 		if parent := rc.Parent; parent != nil { // a composite context outlives the stage it was made in, so sync masks around every step
-			rc.Masks = appendUniqueMasks(rc.Masks, parent.Masks)
-			defer func() { parent.Masks = appendUniqueMasks(parent.Masks, rc.Masks) }()
+			rc.Masks = common.AppendUnique(rc.Masks, parent.Masks)
+			defer func() { parent.Masks = common.AppendUnique(parent.Masks, rc.Masks) }()
 		}
 		return rc.withCommandLogWriter(WithCompositeLogger(ctx, &rc.Masks), executor)
 	}

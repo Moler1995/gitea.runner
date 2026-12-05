@@ -59,6 +59,10 @@ func TestFetchAction(t *testing.T) {
 		mu.Lock()
 		defer mu.Unlock()
 		requests++
+		if _, password, _ := request.BasicAuth(); archives == "private" && (password != "embedded-password" || len(request.Header.Values("Authorization")) != 1) {
+			writer.WriteHeader(http.StatusForbidden)
+			return
+		}
 		ref, ok := strings.CutPrefix(request.URL.Path, "/org/action/archive/")
 		if !ok {
 			backend.ServeHTTP(writer, request)
@@ -70,7 +74,7 @@ func TestFetchAction(t *testing.T) {
 			failures--
 			writer.WriteHeader(http.StatusServiceUnavailable)
 			return
-		case archives == "none":
+		case archives == "none" || archives == "private":
 			http.NotFound(writer, request)
 			return
 		case archives == "unreachable":
@@ -280,6 +284,49 @@ func TestFetchAction(t *testing.T) {
 		_, headers := served()
 		assert.Len(t, headers, 1)
 		assert.NoDirExists(t, filepath.Join(input.Dir, "git"))
+		input.VerifyRead = true
+		serve("prefixed", 0)
+		_, _, err = FetchAction(t.Context(), input)
+		require.NoError(t, err)
+		requests, headers := served()
+		assert.Equal(t, 1, requests)
+		require.Len(t, headers, 1)
+		assert.Equal(t, fmt.Sprintf(`W/"%s-tar.gz-true"`, sha), headers[0].Get("If-None-Match"))
+
+		trace := filepath.Join(input.Dir, "trace")
+		t.Setenv("GIT_TRACE2_EVENT", trace)
+		t.Setenv("GIT_TRACE2_REDACT", "0")
+		serve("private", 0)
+		cleanURL := input.URL
+		input.URL, input.Token = strings.Replace(cleanURL, "://", "://reader:embedded-password@", 1), "embedded-password"
+		_, _, err = FetchAction(t.Context(), input)
+		require.NoError(t, err)
+		_, headers = served()
+		require.Len(t, headers, 1)
+		config := filepath.Join(input.Dir, "git", ".git", "config")
+		origin, err := os.ReadFile(config)
+		require.NoError(t, err)
+		require.False(t, bytes.Contains(origin, []byte("reader:")))
+		input.URL = strings.Replace(input.URL, "reader:", "reader:wrong-", 1)
+		_, _, err = FetchAction(t.Context(), input)
+		require.ErrorContains(t, err, "403")
+		require.NoError(t, os.WriteFile(config, bytes.ReplaceAll(origin, []byte(cleanURL), []byte(input.URL)), 0o600))
+		serve("prefixed", 0)
+		input.OfflineMode = true
+		_, _, err = FetchAction(t.Context(), input)
+		require.NoError(t, err)
+		restored, err := os.ReadFile(config)
+		require.NoError(t, err)
+		require.True(t, bytes.Equal(origin, restored))
+		require.NoError(t, os.WriteFile(config, []byte("["), 0o600))
+		input.OfflineMode = false
+		_, _, err = FetchAction(t.Context(), input)
+		require.NoError(t, err)
+		requests, _ = served()
+		assert.Equal(t, 1, requests)
+		log, err := os.ReadFile(trace)
+		require.NoError(t, err)
+		require.False(t, bytes.Contains(log, []byte("embedded-password")))
 	})
 
 	t.Run("downloads again over a tree whose files changed size or that has no record, not under a job copying it", func(t *testing.T) {
@@ -377,12 +424,13 @@ func TestFetchAction(t *testing.T) {
 		require.NoError(t, os.WriteFile(config, []byte("[url \""+server.URL+"/org/\"]\n\tinsteadOf = https://example.invalid/org/\n"), 0o644))
 		t.Setenv("GIT_CONFIG_GLOBAL", config)
 		input := newInput("main")
-		input.URL = "https://example.invalid/org/action"
+		input.URL, input.Token = "https://reader:embedded-password@example.invalid/org/action", ""
 		_, sha, err := FetchAction(t.Context(), input)
 		require.NoError(t, err)
 		assert.Equal(t, expectedSha, sha)
 		_, headers := served()
-		assert.Len(t, headers, 1)
+		require.Len(t, headers, 1)
+		assert.Empty(t, headers[0].Get("Authorization"))
 		assert.NoDirExists(t, filepath.Join(input.Dir, "git"))
 	})
 }

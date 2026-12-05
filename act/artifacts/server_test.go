@@ -11,7 +11,6 @@ import (
 	"io"
 	"maps"
 	"net/http"
-	"net/http/httptest"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -24,22 +23,34 @@ import (
 
 func TestArtifactFlow(t *testing.T) {
 	artifactPath := t.TempDir()
+	const workflowRun = "1/test.yml/1"
 
-	router := http.NewServeMux()
-	uploads(router, artifactPath)
-	downloads(router, artifactPath)
-	registerV4(router, artifactPath)
-	server := httptest.NewServer(router)
-	defer server.Close()
+	require.ErrorIs(t, Serve(t.Context(), "", "", "", func(server *Server) error {
+		require.Nil(t, server)
+		return io.EOF
+	}), io.EOF)
+	require.NoError(t, Serve(t.Context(), artifactPath, "127.0.0.1", "0", func(server *Server) error {
+		return server.WithRun("1", workflowRun, LocalRuntimeToken("explicit", time.Hour), time.Hour, func(token string) error {
+			return server.WithRun("2", "2/test.yml/1", "", time.Hour, func(otherToken string) error {
+				require.Equal(t, fileName("2/test.yml/1"), backendID(otherToken))
+				testArtifactFlow(t, server, artifactPath, workflowRun, token, otherToken)
+				return nil
+			})
+		})
+	}))
+}
 
-	baseURL := server.URL
-	client := server.Client()
-	client.Timeout = 5 * time.Second
+func testArtifactFlow(t *testing.T, server *Server, artifactPath, workflowRun, token, otherToken string) {
+	const runID = "1"
+	runDir := filepath.Join(artifactPath, fileName(workflowRun))
+	baseURL := "http://127.0.0.1:" + server.Port
+	client := &http.Client{Timeout: 5 * time.Second}
 
 	request := func(t *testing.T, method, rawURL string, body io.Reader, header http.Header) (int, []byte) {
 		t.Helper()
 		req, err := http.NewRequest(method, rawURL, body)
 		require.NoError(t, err)
+		req.Header.Set("Authorization", "Bearer "+token)
 		maps.Copy(req.Header, header)
 		resp, err := client.Do(req)
 		require.NoError(t, err)
@@ -50,24 +61,32 @@ func TestArtifactFlow(t *testing.T) {
 	}
 
 	t.Run("no-artifacts", func(t *testing.T) {
-		status, data := request(t, http.MethodGet, baseURL+"/_apis/pipelines/workflows/0/artifacts", nil, nil)
+		status, data := request(t, http.MethodGet, baseURL+"/_apis/pipelines/workflows/1/artifacts", nil, nil)
 		require.Equal(t, http.StatusOK, status, string(data))
 		var list NamedFileContainerResourceURLResponse
 		require.NoError(t, json.Unmarshal(data, &list))
+		for auth, want := range map[string]int{"": http.StatusUnauthorized, "Basic " + token: http.StatusUnauthorized, "Bearer " + otherToken: http.StatusNotFound} {
+			status, _ := request(t, http.MethodGet, baseURL+"/_apis/pipelines/workflows/1/artifacts", nil, http.Header{"Authorization": {auth}})
+			require.Equal(t, want, status)
+		}
 		require.Zero(t, list.Count)
 		require.Empty(t, list.Value)
 	})
 
 	t.Run("upload-and-download", func(t *testing.T) {
-		const runID, item, content = "1", "my-artifact/data#1%25.txt", "hello artifact\n"
-
+		const item, content = "my-artifact/data#1%25.txt", "hello artifact\n"
 		status, data := request(t, http.MethodPost, baseURL+"/_apis/pipelines/workflows/"+runID+"/artifacts", nil, nil)
 		require.Equal(t, http.StatusOK, status, string(data))
 		var prep FileContainerResourceURL
 		require.NoError(t, json.Unmarshal(data, &prep))
 		require.Equal(t, baseURL+"/upload/"+runID, prep.FileContainerResourceURL)
 
-		status, data = request(t, http.MethodPut, prep.FileContainerResourceURL+"?itemPath="+url.QueryEscape(item), strings.NewReader(content), nil)
+		var compressed bytes.Buffer
+		writer := gzip.NewWriter(&compressed)
+		_, err := io.WriteString(writer, content)
+		require.NoError(t, err)
+		require.NoError(t, writer.Close())
+		status, data = request(t, http.MethodPut, prep.FileContainerResourceURL+"?itemPath="+url.QueryEscape(item), &compressed, http.Header{"Content-Encoding": {"gzip"}})
 		require.Equal(t, http.StatusOK, status, string(data))
 		var msg ResponseMessage
 		require.NoError(t, json.Unmarshal(data, &msg))
@@ -97,13 +116,11 @@ func TestArtifactFlow(t *testing.T) {
 		require.Equal(t, http.StatusOK, status)
 		require.Equal(t, content, string(data))
 
-		stored, err := os.ReadFile(filepath.Join(artifactPath, runID, filepath.FromSlash(item)))
-		require.NoError(t, err)
-		require.Equal(t, content, string(stored))
+		require.FileExists(t, filepath.Join(runDir, filepath.FromSlash(item)+gzipExtension))
 	})
 
 	t.Run("content-range", func(t *testing.T) {
-		const rawURL = "/upload/4?itemPath=chunks.txt"
+		const rawURL = "/upload/1?itemPath=chunks.txt"
 		status, data := request(t, http.MethodPut, baseURL+rawURL, strings.NewReader("first"),
 			http.Header{"Content-Range": []string{"bytes 0-4/12"}})
 		require.Equal(t, http.StatusOK, status, string(data))
@@ -114,57 +131,26 @@ func TestArtifactFlow(t *testing.T) {
 			require.Equal(t, http.StatusOK, status, string(data))
 		}
 
-		stored, err := os.ReadFile(filepath.Join(artifactPath, "4", "chunks.txt"))
+		stored, err := os.ReadFile(filepath.Join(runDir, "chunks.txt"))
 		require.NoError(t, err)
 		require.Equal(t, "first-second", string(stored))
 
 		status, data = request(t, http.MethodPut, baseURL+rawURL, strings.NewReader(""),
 			http.Header{"Content-Range": []string{"bytes 0--1/0"}})
 		require.Equal(t, http.StatusOK, status, string(data))
-		stored, err = os.ReadFile(filepath.Join(artifactPath, "4", "chunks.txt"))
+		stored, err = os.ReadFile(filepath.Join(runDir, "chunks.txt"))
 		require.NoError(t, err)
 		require.Empty(t, stored)
 	})
 
-	t.Run("gzip-roundtrip", func(t *testing.T) {
-		const runID, item, content = "2", "logs/app.log", "compressed payload\n"
-
-		var buf bytes.Buffer
-		gz := gzip.NewWriter(&buf)
-		_, err := gz.Write([]byte(content))
-		require.NoError(t, err)
-		require.NoError(t, gz.Close())
-
-		status, data := request(t, http.MethodPut, baseURL+"/upload/"+runID+"?itemPath="+url.QueryEscape(item),
-			&buf, http.Header{"Content-Encoding": []string{"gzip"}})
-		require.Equal(t, http.StatusOK, status, string(data))
-
-		// stored compressed, with the server's gzip marker suffix
-		_, err = os.Stat(filepath.Join(artifactPath, runID, "logs", "app.log.gz__"))
-		require.NoError(t, err)
-
-		status, data = request(t, http.MethodGet, baseURL+"/download/"+runID+"?itemPath=logs", nil, nil)
-		require.Equal(t, http.StatusOK, status, string(data))
-		var items ContainerItemResponse
-		require.NoError(t, json.Unmarshal(data, &items))
-		require.Len(t, items.Value, 1)
-		require.Equal(t, "logs/app.log", items.Value[0].Path)
-
-		status, data = request(t, http.MethodGet, items.Value[0].ContentLocation, nil, nil)
-		require.Equal(t, http.StatusOK, status)
-		require.Equal(t, content, string(data))
-	})
-
-	// GHSL-2023-004: an itemPath that climbs out of the run directory must be neutralised so the
-	// blob cannot be written outside the artifact root.
 	t.Run("GHSL-2023-004", func(t *testing.T) {
-		const runID, content = "3", "contained\n"
+		const content = "contained\n"
 
 		status, data := request(t, http.MethodPut, baseURL+"/upload/"+runID+"?itemPath="+url.QueryEscape("../../escape.txt"),
 			strings.NewReader(content), nil)
 		require.Equal(t, http.StatusOK, status, string(data))
 
-		stored, err := os.ReadFile(filepath.Join(artifactPath, runID, "escape.txt"))
+		stored, err := os.ReadFile(filepath.Join(runDir, "escape.txt"))
 		require.NoError(t, err)
 		require.Equal(t, content, string(stored))
 
@@ -176,8 +162,25 @@ func TestArtifactFlow(t *testing.T) {
 		require.Equal(t, content, string(data))
 	})
 
+	t.Run("linked directory", func(t *testing.T) {
+		outside := t.TempDir()
+		require.NoError(t, os.WriteFile(filepath.Join(outside, "file"), []byte("original"), 0o600))
+		require.NoError(t, os.Symlink(outside, filepath.Join(runDir, "link")))
+		status, _ := request(t, http.MethodPut, baseURL+"/upload/1?itemPath=link/file", strings.NewReader("replacement"), nil)
+		require.Equal(t, http.StatusBadRequest, status)
+		status, _ = request(t, http.MethodGet, baseURL+"/artifact/1/link/file", nil, nil)
+		require.Equal(t, http.StatusNotFound, status)
+		data, err := os.ReadFile(filepath.Join(outside, "file"))
+		require.NoError(t, err)
+		require.Equal(t, "original", string(data))
+
+		require.NoError(t, os.Symlink(runDir, filepath.Join(artifactPath, fileName("3/test.yml/1"))))
+		require.Error(t, server.WithRun("3", "3/test.yml/1", "linked", time.Hour, func(_token string) error { return nil }))
+	})
+
 	t.Run("v4", func(t *testing.T) {
-		const artifactRef = `"workflow_run_backend_id":"7","name":"50% art@v1"`
+		backendID := fileName("explicit")
+		artifactRef := `"workflow_run_backend_id":"` + backendID + `","name":"50% art@v1"`
 		call := func(method, body string) (int, map[string]any) {
 			status, data := request(t, http.MethodPost, baseURL+artifactServicePath+"/"+method, strings.NewReader(body), nil)
 			var out map[string]any
@@ -185,7 +188,7 @@ func TestArtifactFlow(t *testing.T) {
 			return status, out
 		}
 		put := func(rawURL, body string) int {
-			status, _ := request(t, http.MethodPut, rawURL, strings.NewReader(body), nil)
+			status, _ := request(t, http.MethodPut, rawURL, strings.NewReader(body), http.Header{"Authorization": nil})
 			return status
 		}
 		download := func() (string, http.Header) {
@@ -203,6 +206,19 @@ func TestArtifactFlow(t *testing.T) {
 		status, created := call("CreateArtifact", "{"+artifactRef+"}")
 		require.Equal(t, http.StatusOK, status, created)
 		upload := created["signedUploadUrl"].(string)
+		parsed, err := url.Parse(upload)
+		require.NoError(t, err)
+		for key, value := range map[string]string{"sig": "", "name": "other"} {
+			query := parsed.Query()
+			query.Set(key, value)
+			require.Equal(t, http.StatusUnauthorized, put(baseURL+parsed.Path+"?"+query.Encode(), ""), key)
+		}
+		for _, method := range []string{http.MethodGet, http.MethodHead} {
+			status, _ = request(t, method, upload, nil, nil)
+			require.Equal(t, http.StatusUnauthorized, status)
+		}
+		status, _ = call("ListArtifacts", `{"workflowRunBackendId":"another"}`)
+		require.Equal(t, http.StatusForbidden, status)
 		require.Equal(t, http.StatusCreated, put(upload+"&comp=block&blockid=Yg", "world"))
 		require.Equal(t, http.StatusCreated, put(upload+"&comp=block&blockid=YQ", "hello "))
 		for attempt := range 2 {
@@ -222,16 +238,14 @@ func TestArtifactFlow(t *testing.T) {
 		require.Equal(t, http.StatusConflict, status)
 		require.Equal(t, "already_exists", conflict["code"])
 
-		status, listed := call("ListArtifacts", `{"workflowRunBackendId":"7","idFilter":"`+id+`"}`)
+		status, listed := call("ListArtifacts", `{"workflowRunBackendId":"`+backendID+`","idFilter":"`+id+`"}`)
 		require.Equal(t, http.StatusOK, status)
 		artifacts := listed["artifacts"].([]any)
 		require.Len(t, artifacts, 1)
 		artifact := artifacts[0].(map[string]any)
 		require.Regexp(t, `^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$`, artifact["createdAt"])
 		delete(artifact, "createdAt")
-		require.Equal(t, map[string]any{"workflowRunBackendId": "7", "name": "50% art@v1", "size": "11", "digest": digest, "databaseId": id}, artifact)
-		_, other := call("ListArtifacts", `{"workflow_run_backend_id":"8"}`)
-		require.Empty(t, other["artifacts"])
+		require.Equal(t, map[string]any{"workflowRunBackendId": backendID, "name": "50% art@v1", "size": "11", "digest": digest, "databaseId": id}, artifact)
 
 		body, header := download()
 		require.Equal(t, "hello world", body)
@@ -246,48 +260,48 @@ func TestArtifactFlow(t *testing.T) {
 
 		status, created = call("CreateArtifact", "{"+artifactRef+"}")
 		require.Equal(t, http.StatusOK, status, created)
+		require.Equal(t, http.StatusUnauthorized, put(upload, "stale"))
 		status, _ = request(t, http.MethodPut, created["signedUploadUrl"].(string), strings.NewReader("gz"), http.Header{"X-Ms-Blob-Content-Type": {"application/gzip"}})
 		require.Equal(t, http.StatusCreated, status)
 		status, _ = call("FinalizeArtifact", "{"+artifactRef+`,"size":"2"}`)
 		require.Equal(t, http.StatusOK, status)
-		body, header = download()
-		require.Equal(t, "gz", body)
-		require.Equal(t, "application/gzip", header.Get("Content-Type"))
-		require.Equal(t, "attachment; filename*=UTF-8''50%25%20art%40v1", header.Get("Content-Disposition"))
 
-		rerun := http.NewServeMux()
-		registerV4(rerun, artifactPath)
-		recorder := httptest.NewRecorder()
-		rerun.ServeHTTP(recorder, httptest.NewRequest(http.MethodPost, artifactServicePath+"/CreateArtifact", strings.NewReader("{"+artifactRef+"}")))
-		require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
+		blob := filepath.Join(artifactPath, "v4", fileName(fileName(workflowRun)), fileName("50% art@v1"), "blob")
+		outside := filepath.Join(t.TempDir(), "file")
+		require.NoError(t, os.Rename(blob, outside))
+		require.NoError(t, os.Symlink(outside, blob))
+		status, signed := call("GetSignedArtifactURL", "{"+artifactRef+"}")
+		require.Equal(t, http.StatusOK, status)
+		signedURL := signed["signedUrl"].(string)
+		status, _ = request(t, http.MethodGet, signedURL, nil, nil)
+		require.Equal(t, http.StatusInternalServerError, status)
+		require.NoError(t, os.Rename(outside, blob))
+		status, _ = request(t, http.MethodHead, signedURL, nil, http.Header{"Authorization": nil})
+		require.Equal(t, http.StatusOK, status)
+
+		require.NoError(t, Serve(t.Context(), artifactPath, "127.0.0.1", "0", func(rerun *Server) error {
+			return rerun.WithRun(runID, workflowRun, LocalRuntimeToken("explicit", time.Hour), time.Hour, func(freshToken string) error {
+				oldURL := strings.TrimPrefix(signedURL, baseURL)
+				baseURL = "http://127.0.0.1:" + rerun.Port
+				status, _ = call("ListArtifacts", "{"+artifactRef+"}")
+				require.Equal(t, http.StatusUnauthorized, status)
+				token = freshToken
+				body, header := download()
+				require.Equal(t, "gz", body)
+				require.Equal(t, "application/gzip", header.Get("Content-Type"))
+				require.Equal(t, "attachment; filename*=UTF-8''50%25%20art%40v1", header.Get("Content-Disposition"))
+				status, _ = request(t, http.MethodGet, baseURL+oldURL, nil, nil)
+				require.Equal(t, http.StatusUnauthorized, status)
+				status, _ = call("CreateArtifact", "{"+artifactRef+"}")
+				require.Equal(t, http.StatusOK, status)
+				return nil
+			})
+		}))
 	})
 }
 
-func TestSafeResolve(t *testing.T) {
-	baseDir := "/foo/bar"
-
-	tests := map[string]struct {
-		input string
-		want  string
-	}{
-		"simple":         {input: "baz", want: "/foo/bar/baz"},
-		"nested":         {input: "baz/blue", want: "/foo/bar/baz/blue"},
-		"dots in middle": {input: "baz/../../blue", want: "/foo/bar/blue"},
-		"leading dots":   {input: "../../parent", want: "/foo/bar/parent"},
-		"root path":      {input: "/root", want: "/foo/bar/root"},
-		"root":           {input: "/", want: "/foo/bar"},
-		"empty":          {input: "", want: "/foo/bar"},
+func TestArtifactPath(t *testing.T) {
+	for name, want := range map[string]string{"": ".", "/": ".", "/root": "root", "nested/file": "nested/file", "a/../../b": "b", "../../parent": "parent"} {
+		require.Equal(t, filepath.FromSlash(want), artifactPath(name), name)
 	}
-
-	for name, tc := range tests {
-		t.Run(name, func(t *testing.T) {
-			require.Equal(t, filepath.FromSlash(tc.want), safeResolve(baseDir, tc.input))
-		})
-	}
-}
-
-func TestServeEmptyArtifactPathReturnsCancelableNoop(t *testing.T) {
-	cancel := Serve(t.Context(), "", "127.0.0.1", "0")
-	require.NotNil(t, cancel)
-	cancel()
 }

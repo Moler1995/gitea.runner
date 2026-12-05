@@ -8,27 +8,25 @@ import "time"
 const artifactServicePath = "/twirp/github.actions.results.api.v1.ArtifactService"
 
 type ( // the ArtifactService messages in the protobuf JSON mapping, which writes int64 as strings
+	artifactRequest struct {
+		WorkflowRunBackendID string
+		Name                 string
+		Size                 int64 `json:",string"`
+		Hash                 string
+		NameFilter           string
+		IDFilter             int64 `json:",string"`
+		state                *artifactState
+	}
 	createArtifactResponse struct {
 		Ok              bool   `json:"ok"`
 		SignedUploadURL string `json:"signedUploadUrl"`
 	}
 
-	finalizeArtifactRequest struct {
-		WorkflowRunBackendID string
-		Name                 string
-		Size                 int64 `json:",string"`
-		Hash                 string
-	}
 	finalizeArtifactResponse struct {
 		Ok         bool  `json:"ok"`
 		ArtifactID int64 `json:"artifactId,string"`
 	}
 
-	listArtifactsRequest struct {
-		WorkflowRunBackendID string
-		NameFilter           string
-		IDFilter             int64 `json:",string"`
-	}
 	listArtifactsResponse struct {
 		Artifacts []monolithArtifact `json:"artifacts"`
 	}
@@ -41,15 +39,9 @@ type ( // the ArtifactService messages in the protobuf JSON mapping, which write
 		Digest               string    `json:"digest"`    // empty until the upload is finalized
 	}
 
-	getSignedArtifactURLRequest struct {
-		WorkflowRunBackendID string
-		Name                 string
-	}
 	getSignedArtifactURLResponse struct {
 		SignedURL string `json:"signedUrl"`
 	}
 
-	createArtifactRequest  = getSignedArtifactURLRequest
-	deleteArtifactRequest  = getSignedArtifactURLRequest
 	deleteArtifactResponse = finalizeArtifactResponse
 )

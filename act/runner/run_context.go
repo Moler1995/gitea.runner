@@ -17,7 +17,6 @@ import (
 	"fmt"
 	"io"
 	maps0 "maps"
-	"net"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -74,6 +73,7 @@ type RunContext struct {
 	JobName             string
 	ActionPath          string
 	Parent              *RunContext
+	parentAction        *remoteAction
 	actionInputs        map[string]any // inputs of the composite action this runs, nil for a job
 	Masks               []string
 	cleanUpJobContainer common.Executor
@@ -123,6 +123,8 @@ type RunContext struct {
 	stepEnv            map[string]string
 	unsecureCommandErr error // refused ::set-env::/::add-path::, turned into a step failure
 	unsecureCommandMu  sync.Mutex
+	storedCommandBytes int64
+	maskMu             sync.Mutex
 	checkoutPins       sync.Map // git lookups of contexts no run has pinned
 }
 
@@ -163,6 +165,12 @@ func (rc *RunContext) markFailed() {
 
 // AddMask also hands the mask to the job logger's extra handler, which receives records unmasked.
 func (rc *RunContext) AddMask(ctx context.Context, mask string) {
+	job := rc.topLevelRunContext()
+	job.maskMu.Lock()
+	defer job.maskMu.Unlock()
+	if slices.Contains(rc.Masks, mask) {
+		return
+	}
 	rc.Masks = append(rc.Masks, mask)
 	if masker, ok := common.LoggerHandler(ctx).(interface{ AddMask(string) }); ok {
 		masker.AddMask(mask)
@@ -982,8 +990,7 @@ func (rc *RunContext) UpdateExtraPath(ctx context.Context, githubEnvPath string)
 	defer pathTar.Close()
 
 	reader := tar.NewReader(pathTar)
-	_, err = reader.Next()
-	if err != nil && err != io.EOF {
+	if err := container.CommandFileHeader(reader, githubEnvPath); err != nil && err != io.EOF {
 		return err
 	}
 	decoded := transform.NewReader(reader, unicode.BOMOverride(unicode.UTF8.NewDecoder()))
@@ -1109,7 +1116,8 @@ func (rc *RunContext) waitForServiceContainers() common.Executor {
 		// the first error cancels the rest, so a failure does not wait out a sibling's timeout
 		group, groupCtx := errgroup.WithContext(ctx)
 		for _, svc := range rc.serviceContainers {
-			group.Go(func() error {
+			group.Go(func() (err error) {
+				defer common.RecoverPanic(&err)
 				return svc.waitUntilHealthy(groupCtx, timeout)
 			})
 		}
@@ -1737,23 +1745,6 @@ func withHTTPS(u string) string {
 	return "https://" + u
 }
 
-func isLocalCheckout(ghc *model.GithubContext, step *model.Step) bool {
-	if step.Type() != model.StepTypeUsesActionRemote {
-		return false
-	}
-	if uses, err := model.ParseActionUses(step.Uses); err != nil || uses.Owner != "actions" || uses.Repo != "checkout" {
-		return false
-	}
-
-	if repository, ok := step.With["repository"]; ok && repository != ghc.Repository {
-		return false
-	}
-	if repository, ok := step.With["ref"]; ok && repository != ghc.Ref {
-		return false
-	}
-	return true
-}
-
 // aliasGiteaEnv mirrors the runner's GITHUB_* variables as GITEA_*, call it after the last write to them.
 func aliasGiteaEnv(env map[string]string) {
 	for _, suffix := range []string{
@@ -1834,11 +1825,6 @@ func (rc *RunContext) withGithubEnv(_ctx context.Context, github *model.GithubCo
 	}
 	if rc.topLevelRunContext().Config.RunnerDebug() {
 		env["RUNNER_DEBUG"] = "1"
-	}
-
-	if rc.Config.ArtifactServerPath != "" {
-		env["ACTIONS_RUNTIME_URL"] = cmp.Or(os.Getenv("ACTIONS_RUNTIME_URL"), "http://"+net.JoinHostPort(rc.Config.ArtifactServerAddr, rc.Config.ArtifactServerPort)+"/")
-		env["ACTIONS_RUNTIME_TOKEN"] = cmp.Or(rc.runtimeToken, os.Getenv("ACTIONS_RUNTIME_TOKEN"), "token")
 	}
 }
 
