@@ -88,7 +88,7 @@ func (sal *stepActionLocal) main() common.Executor {
 }
 
 func (sal *stepActionLocal) post() common.Executor {
-	return runStepExecutor(sal, stepStagePost, runActionHook(sal, stepStagePost)).If(hasPostStep(sal)).If(shouldRunPostStep(sal))
+	return runStepExecutor(sal, stepStagePost, runActionHook(sal, stepStagePost)).If(shouldRunPostStep(sal))
 }
 
 func (sal *stepActionLocal) getRunContext() *RunContext {

@@ -527,9 +527,27 @@ func TestActionHasPreAndPostStep(t *testing.T) {
 	assert.True(t, hasPreStep(newStep(model.ActionRuns{Using: "composite", Steps: []model.Step{{Run: "true"}, {Uses: "actions/cache@v4"}}}))(ctx))
 
 	assert.False(t, hasPreStep(newStep(model.ActionRuns{Using: "docker", Image: "Dockerfile"}))(ctx))
-	assert.False(t, hasPostStep(newStep(model.ActionRuns{Using: "docker", Image: "Dockerfile"}))(ctx))
+	assert.False(t, hasPostStep(newStep(model.ActionRuns{Using: "docker", Image: "Dockerfile"})))
 
 	withStages := model.ActionRuns{Using: "docker", Image: "Dockerfile", PreEntrypoint: "pre.sh", PostEntrypoint: "post.sh"}
 	assert.True(t, hasPreStep(newStep(withStages))(ctx))
-	assert.True(t, hasPostStep(newStep(withStages))(ctx))
+	assert.True(t, hasPostStep(newStep(withStages)))
+
+	rc := &RunContext{StepResults: map[string]*model.StepResult{"ran": {Conclusion: model.StepStatusSuccess}, "skipped": {Conclusion: model.StepStatusSkipped}}}
+	composite := model.ActionRuns{Using: "composite"}
+	withPost := model.ActionRuns{Using: "node24", Post: "post.js"}
+	action := func(id string, runs model.ActionRuns, actions ...actionStep) *stepActionRemote {
+		return &stepActionRemote{Step: &model.Step{ID: id}, RunContext: rc, action: &model.Action{Runs: runs}, compositeSteps: &compositeSteps{actions: actions}}
+	}
+
+	assert.False(t, hasPostStep(newStep(composite)))
+	assert.False(t, shouldRunPostStep(action("ran", composite, action("ran", model.ActionRuns{Using: "node24"}), action("skipped", withPost), action("unreached", withPost)))(ctx))
+	assert.True(t, shouldRunPostStep(action("ran", composite, action("ran", composite, action("ran", withPost))))(ctx))
+
+	child := action("unreached", withPost)
+	child.preStepStarted = true
+	assert.True(t, shouldRunPostStep(child)(ctx))
+	skipped := action("skipped", composite, child)
+	skipped.preStepStarted = true
+	assert.False(t, shouldRunPostStep(skipped)(ctx))
 }

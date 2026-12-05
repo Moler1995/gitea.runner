@@ -103,14 +103,15 @@ func execAsComposite(ctx context.Context, step actionStep, inputs map[string]str
 }
 
 type compositeSteps struct {
-	pre  common.Executor
-	main common.Executor
-	post common.Executor
+	actions []actionStep
+	pre     common.Executor
+	main    common.Executor
+	post    common.Executor
 }
 
 func invalidCompositeSteps(err error) *compositeSteps {
 	fail := common.NewErrorExecutor(err)
-	return &compositeSteps{pre: fail, main: fail, post: common.NewPipelineExecutor()}
+	return &compositeSteps{pre: fail, main: fail}
 }
 
 func numberStep(step *model.Step, number int, ids []string) []string {
@@ -143,6 +144,7 @@ func (rc *RunContext) compositeExecutor(action *model.Action) *compositeSteps {
 
 	steps := make([]common.Executor, 0)
 	preSteps := make([]common.Executor, 0)
+	var actions []actionStep
 	var postExecutor common.Executor
 
 	sf := &stepFactoryImpl{}
@@ -155,6 +157,9 @@ func (rc *RunContext) compositeExecutor(action *model.Action) *compositeSteps {
 			return invalidCompositeSteps(err)
 		}
 
+		if child, ok := step.(actionStep); ok {
+			actions = append(actions, child)
+		}
 		stepID := step.getStepModel().ID
 		preSteps = append(preSteps, newCompositeStepLogExecutor(rc.newCompositeCommandExecutor(step.pre()), stepID))
 
@@ -174,13 +179,16 @@ func (rc *RunContext) compositeExecutor(action *model.Action) *compositeSteps {
 	steps = append(steps, common.JobError)
 	preSteps = append(preSteps, common.JobError)
 	return &compositeSteps{
+		actions: actions,
 		pre: func(ctx context.Context) error {
 			return common.NewPipelineExecutor(preSteps...)(common.WithJobErrorContainer(ctx))
 		},
 		main: func(ctx context.Context) error {
 			return common.NewPipelineExecutor(steps...)(common.WithJobErrorContainer(ctx))
 		},
-		post: postExecutor,
+		post: func(ctx context.Context) error {
+			return common.NewPipelineExecutor(postExecutor, common.JobError)(common.WithJobErrorContainer(ctx))
+		},
 	}
 }
 

@@ -178,7 +178,7 @@ func (sar *stepActionRemote) main() common.Executor {
 }
 
 func (sar *stepActionRemote) post() common.Executor {
-	return runStepExecutor(sar, stepStagePost, runActionHook(sar, stepStagePost)).If(hasPostStep(sar)).If(shouldRunPostStep(sar))
+	return runStepExecutor(sar, stepStagePost, runActionHook(sar, stepStagePost)).If(shouldRunPostStep(sar))
 }
 
 func (sar *stepActionRemote) containerKey() string {

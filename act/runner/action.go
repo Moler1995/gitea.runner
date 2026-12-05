@@ -525,38 +525,32 @@ func actionSourcePaths(step actionStep) (actionDir, actionPath string) {
 
 func shouldRunPostStep(step actionStep) common.Conditional {
 	return func(ctx context.Context) bool {
-		if remote, ok := step.(*stepActionRemote); ok && remote.preStepStarted && !remote.action.Runs.Using.IsComposite() {
-			return true
-		}
-		log := common.Logger(ctx)
-		stepResults := step.getRunContext().StepResults
-		stepResult := stepResults[step.getStepModel().ID]
-
-		if stepResult == nil {
-			log.With("stepResult", model.StepStatusSkipped).Debugf("skipping post step for '%s'; step was not executed", step.getStepModel())
+		if !actionStarted(step) {
+			common.Logger(ctx).With("stepResult", model.StepStatusSkipped).Debugf("skipping post step for '%s'; its action did not start", step.getStepModel())
 			return false
 		}
-
-		if stepResult.Conclusion == model.StepStatusSkipped {
-			log.With("stepResult", model.StepStatusSkipped).Debugf("skipping post step for '%s'; main step was skipped", step.getStepModel())
-			return false
-		}
-
-		if step.getActionModel() == nil {
-			log.With("stepResult", model.StepStatusSkipped).Debugf("skipping post step for '%s': no action model available", step.getStepModel())
-			return false
-		}
-
-		return true
+		return hasPostStep(step)
 	}
 }
 
-func hasPostStep(step actionStep) common.Conditional {
-	return func(ctx context.Context) bool {
-		runs := &step.getActionModel().Runs
-		return runs.Using.IsComposite() || (runs.Using.IsDocker() && runs.PostEntrypoint != "") ||
-			((runs.Using.IsNode() || runs.Using == model.ActionRunsUsingGo) && runs.Post != "")
+func actionStarted(step actionStep) bool {
+	if step.getActionModel() == nil {
+		return false
 	}
+	if remote, ok := step.(*stepActionRemote); ok && remote.preStepStarted && !remote.action.Runs.Using.IsComposite() {
+		return true
+	}
+	result := step.getRunContext().StepResults[step.getStepModel().ID]
+	return result != nil && result.Conclusion != model.StepStatusSkipped
+}
+
+func hasPostStep(step actionStep) bool {
+	runs := &step.getActionModel().Runs
+	if runs.Using.IsComposite() { // its post step only runs the post steps of its started actions
+		composite := step.getCompositeSteps()
+		return composite != nil && slices.ContainsFunc(composite.actions, func(child actionStep) bool { return actionStarted(child) && hasPostStep(child) })
+	}
+	return (runs.Using.IsDocker() && runs.PostEntrypoint != "") || ((runs.Using.IsNode() || runs.Using == model.ActionRunsUsingGo) && runs.Post != "")
 }
 
 func runActionHook(step actionStep, stage stepStage) common.Executor {
@@ -579,19 +573,14 @@ func runActionHook(step actionStep, stage stepStage) common.Executor {
 				return err
 			}
 			step.getCompositeRunContext(ctx, inputs)
-			if pre := step.getCompositeSteps().pre; pre != nil {
-				return pre(ctx)
-			}
+			return step.getCompositeSteps().pre(ctx)
 		} else {
 			actionDir, actionPath := actionSourcePaths(step)
 			_, containerActionDir := getContainerActionPaths(step)
 			if err := maybeCopyToActionDir(ctx, step, actionDir, actionPath, containerActionDir); err != nil {
 				return err
 			}
-			if steps := step.getCompositeSteps(); steps != nil && steps.post != nil {
-				return steps.post(ctx)
-			}
+			return step.getCompositeSteps().post(ctx)
 		}
-		return errors.New("missing steps in composite action")
 	}
 }

@@ -146,7 +146,6 @@ func TestCompositeActionParity(t *testing.T) {
 		tooDeep := newTestCompositeRunContext(t, rc).compositeExecutor(action)
 		require.ErrorContains(t, tooDeep.pre(t.Context()), "maximum nesting depth of 100")
 		require.ErrorContains(t, tooDeep.main(t.Context()), "maximum nesting depth of 100")
-		require.NoError(t, tooDeep.post(t.Context()))
 		sibling := &stepActionLocal{RunContext: rc.Parent, Step: &model.Step{Uses: "./sibling"}, action: action}
 		allowed := sibling.getCompositeRunContext(t.Context(), nil)
 		require.Same(t, allowed, sibling.getCompositeRunContext(t.Context(), nil))
