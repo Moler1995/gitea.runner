@@ -19,14 +19,31 @@ type Flusher interface {
 	Flush()
 }
 
+type BoundedBuffer struct {
+	data       []byte
+	Limit      int
+	Overflowed bool
+}
+
+func (b *BoundedBuffer) Write(p []byte) (int, error) {
+	if len(p) > b.Limit-len(b.data) {
+		b.Overflowed = true
+	} else if !b.Overflowed {
+		b.data = append(b.data, p...)
+	}
+	return len(p), nil
+}
+
+func (b *BoundedBuffer) String() string { return string(b.data) }
+
 type lineWriter struct {
-	buffer   bytes.Buffer
+	buffer   BoundedBuffer
 	handlers []LineHandler
 }
 
 // NewLineWriter creates a new instance of a line writer
 func NewLineWriter(handlers ...LineHandler) io.Writer {
-	return &lineWriter{handlers: handlers}
+	return &lineWriter{buffer: BoundedBuffer{Limit: MaxLineSize}, handlers: handlers}
 }
 
 // FlushWriter flushes w if it implements Flusher. It is a no-op otherwise, so
@@ -37,12 +54,13 @@ func FlushWriter(w io.Writer) {
 	}
 }
 
+const MaxLineSize = 16 << 20
+
 func (lw *lineWriter) Write(p []byte) (int, error) {
-	for line := range bytes.SplitAfterSeq(p, []byte{'\n'}) {
+	for line := range bytes.Lines(p) {
 		_, _ = lw.buffer.Write(line)
-		if len(line) > 0 && line[len(line)-1] == '\n' {
-			lw.handleLine(lw.buffer.String())
-			lw.buffer.Reset()
+		if line[len(line)-1] == '\n' {
+			lw.Flush()
 		}
 	}
 	return len(p), nil
@@ -52,17 +70,17 @@ func (lw *lineWriter) Write(p []byte) (int, error) {
 // It is safe to call multiple times; subsequent calls with an empty buffer are
 // no-ops.
 func (lw *lineWriter) Flush() {
-	if lw.buffer.Len() == 0 {
+	if lw.buffer.Overflowed {
+		lw.buffer.data = append(lw.buffer.data[:0], "[output line longer than 16 MiB omitted]\n"...) // partial output could expose a masked value
+		lw.buffer.Overflowed = false
+	} else if len(lw.buffer.data) == 0 {
 		return
 	}
-	lw.handleLine(lw.buffer.String())
-	lw.buffer.Reset()
-}
-
-func (lw *lineWriter) handleLine(line string) {
+	line := lw.buffer.String()
 	for _, h := range lw.handlers {
 		if !h(line) {
 			break
 		}
 	}
+	lw.buffer.data = lw.buffer.data[:0]
 }

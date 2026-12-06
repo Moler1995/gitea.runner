@@ -266,6 +266,8 @@ container:
   #   options: --volume /host/toolcache:/opt/hostedtoolcache
   # With privileged disabled, options that could escape the container (--security-opt, --device,
   # --cap-add, --pid, ...) are ignored in a workflow's container.options, but keep working here.
+  # Limits set here cap what a workflow can request for the job container.
+  # A workflow cannot override --user or turn off --read-only when enabled here.
   #options:
   # The parent directory of a job's working directory.
   # NOTE: There is no need to add the first '/' of the path as runner will add it automatically.

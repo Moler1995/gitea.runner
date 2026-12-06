@@ -80,16 +80,29 @@ func privateMount(dir string) (release func(), err error) {
 	}, nil
 }
 
+// start keeps a temporary thread until release, as a child that asked for its parent's death signal gets it when that thread exits.
+func (t *jobThread) start(call func()) (release func()) {
+	if t != nil {
+		t.run(call)
+		return func() {}
+	}
+	t, _ = startJobThread("", "")
+	t.run(call)
+	return func() { close(t.stopped) }
+}
+
 // startJobThread starts a locked thread, ending with its goroutine, whose children see source at target and get no ambient CAP_SYS_ADMIN.
 func startJobThread(source, target string) (*jobThread, error) {
 	thread := &jobThread{calls: make(chan func()), stopped: make(chan struct{})}
 	started := make(chan error)
 	go func() {
 		runtime.LockOSThread()
-		err := unix.Unshare(unix.CLONE_NEWNS)
-		if err == nil {
-			unmountAll(target)
-			err = unix.Mount(source, target, "", unix.MS_BIND, "")
+		var err error
+		if source != "" {
+			if err = unix.Unshare(unix.CLONE_NEWNS); err == nil {
+				unmountAll(target)
+				err = unix.Mount(source, target, "", unix.MS_BIND, "")
+			}
 		}
 		_ = unix.Prctl(unix.PR_CAP_AMBIENT, unix.PR_CAP_AMBIENT_LOWER, unix.CAP_SYS_ADMIN, 0, 0)
 		started <- err

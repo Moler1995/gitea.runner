@@ -30,8 +30,8 @@ func (salm *stepActionMocks) runAction(step actionStep) common.Executor {
 	return args.Get(0).(func(context.Context) error)
 }
 
-func (salm *stepActionMocks) readAction(_ctx context.Context, step *model.Step, actionDir, actionPath string, readFile actionYamlReader, writeFile fileWriter) (*model.Action, error) {
-	args := salm.Called(step, actionDir, actionPath, readFile, writeFile)
+func (salm *stepActionMocks) readAction(_ctx context.Context, step *model.Step, actionDir, actionPath string, readFile actionYamlReader) (*model.Action, error) {
+	args := salm.Called(step, actionDir, actionPath, readFile)
 	return args.Get(0).(*model.Action), args.Error(1)
 }
 
@@ -84,7 +84,7 @@ func TestStepActionLocalTest(t *testing.T) {
 	require.NoError(t, sal.Step.Env.Encode(map[string]string{"STEP_VALUE": "step", "GITHUB_ACTION_REPOSITORY": "forged/repo", "GITHUB_ACTION_REF": "forged-ref"}))
 	require.NoError(t, sal.Step.RawWith.Encode(map[string]string{"identity": "${{ github.action_repository }}|${{ github.action_ref }}"}))
 
-	salm.On("readAction", sal.Step, filepath.Clean("/tmp/path/to/action"), "", mock.Anything, mock.Anything).
+	salm.On("readAction", sal.Step, filepath.Clean("/tmp/path/to/action"), "", mock.Anything).
 		Return(&model.Action{}, nil)
 
 	expectStepFileCommands(t, cm)

@@ -55,25 +55,36 @@ func (l Labels) RequireDocker() bool {
 	return slices.ContainsFunc(l, func(label *Label) bool { return label.Schema == SchemeDocker })
 }
 
-// PickPlatform returns the platform of the first runs-on entry this runner has a label for, or "".
-func (l Labels) PickPlatform(runsOn []string) string {
-	platforms := make(map[string]string, len(l))
-	for _, label := range l {
-		switch label.Schema {
-		case SchemeDocker:
-			// "//" will be ignored
-			platforms[label.Name] = strings.TrimPrefix(label.Arg, "//")
-		case SchemeKubernetes:
-			platforms[label.Name] = SchemeKubernetes + ":" + label.Arg
-		case SchemeHost:
-			platforms[label.Name] = SelfHostedPlatform
-		default:
-			continue
+func (l Labels) Lookup(name string) *Label {
+	var folded *Label
+	for _, label := range slices.Backward(l) {
+		if label.Name == name {
+			return label
+		}
+		if folded == nil && strings.EqualFold(name, label.Name) {
+			folded = label
 		}
 	}
-	for _, v := range runsOn {
-		if v, ok := platforms[v]; ok {
-			return v
+	return folded
+}
+
+// PickPlatform returns the platform of the first runs-on entry this runner has a label for, or "".
+func (l Labels) PickPlatform(runsOn []string) string {
+	for _, exact := range []bool{true, false} { // Gitea assigns jobs ignoring case, an exactly named label still goes first
+		for _, name := range runsOn {
+			label := l.Lookup(name)
+			if label == nil || exact && label.Name != name {
+				continue
+			}
+			switch label.Schema {
+			case SchemeDocker:
+				// "//" will be ignored
+				return strings.TrimPrefix(label.Arg, "//")
+			case SchemeKubernetes:
+				return SchemeKubernetes + ":" + label.Arg
+			case SchemeHost:
+				return SelfHostedPlatform
+			}
 		}
 	}
 	return ""

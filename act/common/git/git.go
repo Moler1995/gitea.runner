@@ -52,25 +52,25 @@ var (
 func AcquireCloneLock(ctx context.Context, dir string) (func(), error) {
 	dir = filepath.Clean(dir)
 	if runtime.GOOS == "plan9" {
-		return cloneLocks.Lock(dir), nil
+		return cloneLocks.LockContext(ctx, dir)
 	}
 	if err := os.MkdirAll(filepath.Dir(dir), 0o755); err != nil {
 		return nil, err
 	}
-	for {
+	for ctx.Err() == nil {
 		release, err := lock.TryLock(dir)
 		if err == nil {
 			return func() { _ = release() }, nil
 		}
 		if !errors.Is(err, lock.ErrLocked) {
-			return cloneLocks.Lock(dir), nil
+			return cloneLocks.LockContext(ctx, dir)
 		}
 		select {
 		case <-ctx.Done():
-			return nil, ctx.Err()
 		case <-time.After(50 * time.Millisecond):
 		}
 	}
+	return nil, ctx.Err()
 }
 
 type Error struct {
@@ -131,14 +131,14 @@ func FindGitRef(ctx context.Context, file string) (string, error) {
 
 // FindGithubRepo get the repo
 func FindGithubRepo(ctx context.Context, file string) (string, error) {
-	url, err := findGitRemoteURL(ctx, file)
+	url, err := findGitRemoteURL(ctx, file, false)
 	if err != nil {
 		return "", err
 	}
 	return findGitSlug(url)
 }
 
-func findGitRemoteURL(ctx context.Context, file string) (string, error) {
+func findGitRemoteURL(ctx context.Context, file string, scrub bool) (string, error) {
 	urls, err := gitOutput(ctx, file, "config", "--get-all", "remote.origin.url") // `remote get-url` applies insteadOf
 	if err != nil {
 		return "", err
@@ -146,8 +146,17 @@ func findGitRemoteURL(ctx context.Context, file string) (string, error) {
 	if urls == "" {
 		return "", errors.New("remote 'origin' exists but has no URL")
 	}
-	url, _, _ := strings.Cut(urls, "\n")
-	return url, nil
+	first, others, _ := strings.Cut(urls, "\n")
+	origin := NewGitCloneExecutorInput{URL: first}
+	if scrub && strings.Contains(urls, "@") {
+		if err := origin.stripUserinfo(); err != nil {
+			return "", err
+		}
+		if origin.userinfo != nil || strings.Contains(others, "@") {
+			_, _ = runGit(ctx, file, nil, "config", "--local", "--replace-all", "remote.origin.url", origin.URL)
+		}
+	}
+	return origin.URL, nil
 }
 
 func findGitSlug(remoteURL string) (string, error) {
@@ -178,6 +187,8 @@ type NewGitCloneExecutorInput struct {
 	Dir         string
 	Token       string
 	OfflineMode bool
+	VerifyRead  bool
+	userinfo    *url.Userinfo
 
 	// Depth limits the clone/fetch to the given number of commits from the tip of the requested ref.
 	// 0 for full clone.
@@ -190,8 +201,25 @@ type NewGitCloneExecutorInput struct {
 	Transport                     http.RoundTripper // for FetchAction's archive downloads, nil for http.DefaultTransport
 }
 
+func (input *NewGitCloneExecutorInput) stripUserinfo() error {
+	if strings.Contains(input.URL, "://") {
+		source, err := url.Parse(input.URL)
+		if err != nil {
+			return errors.New("invalid clone URL")
+		}
+		if _, hasPassword := source.User.Password(); hasPassword {
+			input.userinfo, source.User = source.User, nil
+			input.URL = source.String()
+		}
+	}
+	return nil
+}
+
 // CloneIfRequired reports whether an existing local clone was reused.
 func CloneIfRequired(ctx context.Context, input NewGitCloneExecutorInput, logger *logging.Logger) (bool, error) {
+	if err := input.stripUserinfo(); err != nil {
+		return false, err
+	}
 	var origin string
 	gitDir := filepath.Join(input.Dir, ".git")
 	_, err := os.Stat(gitDir) // without it git would discover a repository around Dir
@@ -199,7 +227,7 @@ func CloneIfRequired(ctx context.Context, input NewGitCloneExecutorInput, logger
 		err = findStaleLock(gitDir)
 	}
 	if err == nil {
-		origin, err = findGitRemoteURL(ctx, input.Dir)
+		origin, err = findGitRemoteURL(ctx, input.Dir, true)
 	}
 	if err == nil && origin == input.URL {
 		return true, nil
@@ -208,7 +236,7 @@ func CloneIfRequired(ctx context.Context, input NewGitCloneExecutorInput, logger
 		return false, ctxErr
 	}
 	if err == nil {
-		logger.Debugf("Removing cached clone at %s because origin URL changed from %s to %s", input.Dir, origin, input.URL)
+		logger.Debugf("Removing cached clone at %s because its origin URL changed", input.Dir)
 	} else if _, statErr := os.Stat(input.Dir); statErr == nil {
 		logger.Debugf("Removing cached clone at %s because it cannot be reused: %v", input.Dir, err)
 	}
@@ -241,6 +269,9 @@ func findStaleLock(gitDir string) error {
 
 // NewGitCloneExecutor creates an executor to clone git repos
 func NewGitCloneExecutor(input NewGitCloneExecutorInput) common.Executor {
+	if err := input.stripUserinfo(); err != nil {
+		return common.NewErrorExecutor(err)
+	}
 	return func(ctx context.Context) error {
 		logger := common.Logger(ctx)
 		logger.Infof("git clone '%s' # ref=%s", input.URL, input.Ref)
@@ -283,6 +314,8 @@ func resolveClone(ctx context.Context, input NewGitCloneExecutorInput) (string, 
 			return "", false, err
 		}
 		resolved, err = resolveRef(ctx, input.Dir, input.Ref)
+	} else if reused && input.VerifyRead {
+		_, err = runGit(ctx, "", &input, "ls-remote", "--", input.URL, "HEAD")
 	}
 	if err != nil {
 		logger.Errorf("Unable to resolve %s: %v", input.Ref, err)
@@ -305,7 +338,7 @@ func clone(ctx context.Context, input NewGitCloneExecutorInput) error {
 			args = append(args, "--branch", input.Ref)
 		}
 	}
-	args = append(args, input.URL, input.Dir)
+	args = append(args, "--", input.URL, input.Dir)
 	if _, err := runGit(ctx, "", &input, args...); err == nil {
 		return nil
 	} else if input.Depth == 0 {
@@ -314,18 +347,18 @@ func clone(ctx context.Context, input NewGitCloneExecutorInput) error {
 	if err := removePartialClone(input.Dir); err != nil {
 		return err
 	}
-	_, err := runGit(ctx, "", &input, "clone", "--no-checkout", input.URL, input.Dir)
+	_, err := runGit(ctx, "", &input, "clone", "--no-checkout", "--", input.URL, input.Dir)
 	return err
 }
 
 func shallowPinnedClone(ctx context.Context, input NewGitCloneExecutorInput) error {
-	if _, err := runGit(ctx, "", &input, "init", "--object-format="+ObjectFormat(input.Ref), input.Dir); err != nil {
+	if _, err := runGit(ctx, "", &input, "init", "--object-format="+ObjectFormat(input.Ref), "--", input.Dir); err != nil {
 		return err
 	}
-	if _, err := runGit(ctx, input.Dir, &input, "remote", "add", "origin", input.URL); err != nil {
+	if _, err := runGit(ctx, input.Dir, &input, "remote", "add", "--", "origin", input.URL); err != nil {
 		return err
 	}
-	_, err := runGit(ctx, input.Dir, &input, "fetch", "--depth", strconv.Itoa(input.Depth), "--no-tags", "origin", "+"+input.Ref+":refs/pinned/"+input.Ref)
+	_, err := runGit(ctx, input.Dir, &input, "fetch", "--depth", strconv.Itoa(input.Depth), "--no-tags", "--", "origin", "+"+input.Ref+":refs/pinned/"+input.Ref)
 	return err
 }
 
@@ -334,7 +367,7 @@ func fetch(ctx context.Context, input NewGitCloneExecutorInput) error {
 	if _, err := os.Stat(filepath.Join(input.Dir, ".git", "shallow")); err == nil {
 		args = append(args, "--depth", "1", "--no-tags")
 	}
-	_, err := runGit(ctx, input.Dir, &input, append(args, "origin", "+"+input.Ref+":"+cachedRef(input.Ref))...) // git picks the remote ref, a tag before a branch
+	_, err := runGit(ctx, input.Dir, &input, append(args, "--", "origin", "+"+input.Ref+":"+cachedRef(input.Ref))...) // git picks the remote ref, a tag before a branch
 	return err
 }
 
@@ -345,21 +378,22 @@ func cachedRef(ref string) string {
 func resolveRef(ctx context.Context, dir, ref string) (string, error) {
 	if !isFullObjectID(ref) {
 		revisions := []string{cachedRef(ref) + "^{commit}", "refs/tags/" + ref + "^{commit}", "refs/remotes/origin/" + ref + "^{commit}"}
+		var output strings.Builder
 		if strings.ContainsAny(ref, "\x00\n") {
 			for _, revision := range revisions {
-				if sha, err := gitOutput(ctx, dir, "rev-parse", "--verify", revision); err == nil {
+				if sha, err := gitOutput(ctx, dir, "rev-parse", "--verify", "--end-of-options", revision); err == nil {
 					return sha, nil
 				}
 			}
-		} else if output, err := runGitWithStdin(ctx, dir, nil, strings.NewReader(strings.Join(revisions, "\n")+"\n"), "cat-file", "--batch-check=%(objectname)"); err == nil {
-			for sha := range strings.SplitSeq(string(output), "\n") {
+		} else if err := writeGitOutput(ctx, dir, nil, strings.NewReader(strings.Join(revisions, "\n")+"\n"), &output, "cat-file", "--batch-check=%(objectname)"); err == nil {
+			for sha := range strings.SplitSeq(output.String(), "\n") {
 				if isFullObjectID(sha) {
 					return sha, nil
 				}
 			}
 		}
 	}
-	sha, err := gitOutput(ctx, dir, "rev-parse", "--verify", ref+"^{commit}")
+	sha, err := gitOutput(ctx, dir, "rev-parse", "--verify", "--end-of-options", ref+"^{commit}")
 	if err != nil {
 		return "", err
 	}
@@ -377,7 +411,7 @@ func verifyPin(ctx context.Context, gitDir, ref, sha string) error {
 		return nil
 	}
 	if gitDir != "" && len(ref) == len(sha) {
-		objects, err := gitOutput(ctx, gitDir, "rev-parse", ref+"^{tag}", ref+"^{commit}")
+		objects, err := gitOutput(ctx, gitDir, "rev-parse", "--revs-only", "--end-of-options", ref+"^{tag}", ref+"^{commit}")
 		if err == nil && strings.EqualFold(objects, ref+"\n"+sha) {
 			return nil
 		}
@@ -494,13 +528,19 @@ func ListFiles(ctx context.Context, dir string) ([]string, error) {
 }
 
 func runGit(ctx context.Context, dir string, input *NewGitCloneExecutorInput, args ...string) ([]byte, error) {
-	return runGitWithStdin(ctx, dir, input, nil, args...)
+	var stdout bytes.Buffer
+	err := writeGitOutput(ctx, dir, input, nil, &stdout, args...)
+	return stdout.Bytes(), err
 }
 
-func runGitWithStdin(ctx context.Context, dir string, input *NewGitCloneExecutorInput, stdin io.Reader, args ...string) ([]byte, error) {
+func writeGitOutput(ctx context.Context, dir string, input *NewGitCloneExecutorInput, stdin io.Reader, stdout io.Writer, args ...string) error {
 	config := []string{"core.autocrlf=false", "core.eol=lf"} // keep action files LF
 	if input != nil {
-		config = append(config, RemoteConfig(input.Token, input.InsecureSkipTLS)...)
+		var token string
+		if input.userinfo == nil {
+			token = input.Token
+		}
+		config = append(config, RemoteConfig(token, input.InsecureSkipTLS)...)
 		config = append(config, SSLConfig("http.", input.ClientCertFile, input.ClientKeyFile, input.CAFile, runtime.GOOS)...)
 	}
 	if dir != "" {
@@ -512,7 +552,19 @@ func runGitWithStdin(ctx context.Context, dir string, input *NewGitCloneExecutor
 		name, _, _ := strings.Cut(entry, "=")
 		return slices.Contains(LocalEnvVars, name)
 	})
-	for key, value := range ConfigEnv(config...) {
+	gitEnv := ConfigEnv(config...)
+	if input != nil && input.userinfo != nil {
+		source, _ := url.Parse(input.URL)
+		if source.Scheme != "http" && source.Scheme != "https" {
+			return errors.New("password in a non-HTTP clone URL")
+		}
+		index := strconv.Itoa(len(config))
+		password, _ := input.userinfo.Password()
+		gitEnv["GIT_CONFIG_KEY_"+index] = "http." + source.Scheme + "://" + source.Host + "/.extraHeader" // scoped, so a host that insteadOf rewrites to gets none
+		gitEnv["GIT_CONFIG_VALUE_"+index] = "Authorization: Basic " + base64.StdEncoding.EncodeToString([]byte(input.userinfo.Username()+":"+password))
+		gitEnv["GIT_CONFIG_COUNT"] = strconv.Itoa(len(config) + 1)
+	}
+	for key, value := range gitEnv {
 		cmd.Env = append(cmd.Env, key+"="+value)
 	}
 	cmd.Env = append(cmd.Env, "GIT_TERMINAL_PROMPT=0", "GIT_NO_REPLACE_OBJECTS=1")
@@ -523,9 +575,8 @@ func runGitWithStdin(ctx context.Context, dir string, input *NewGitCloneExecutor
 		cmd.Cancel = func() error { return cmd.Process.Signal(os.Interrupt) } // lets git remove its lock files
 	}
 	cmd.WaitDelay = time.Second
-	var stdout bytes.Buffer
 	var stderr strings.Builder
-	cmd.Stdout = &stdout
+	cmd.Stdout = stdout
 	cmd.Stderr = &stderr
 	err := cmd.Start()
 	if err == nil {
@@ -537,7 +588,7 @@ func runGitWithStdin(ctx context.Context, dir string, input *NewGitCloneExecutor
 		err = cmd.Wait()
 	}
 	if err != nil {
-		return stdout.Bytes(), fmt.Errorf("git %s: %w: %s", strings.Join(args, " "), err, strings.TrimSpace(stderr.String()))
+		return fmt.Errorf("git %s: %w: %s", strings.Join(args, " "), err, strings.TrimSpace(stderr.String()))
 	}
-	return stdout.Bytes(), nil
+	return nil
 }

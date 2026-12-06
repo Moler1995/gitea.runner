@@ -21,6 +21,7 @@ import (
 	"gitea.com/gitea/runner/act/artifactcache"
 	"gitea.com/gitea/runner/act/common"
 	"gitea.com/gitea/runner/act/common/logging"
+	"gitea.com/gitea/runner/act/common/logging/logtest"
 	"gitea.com/gitea/runner/act/container"
 	"gitea.com/gitea/runner/act/runner"
 	clientmocks "gitea.com/gitea/runner/internal/pkg/client/mocks"
@@ -275,7 +276,7 @@ func TestRunnerKubernetesOptionsLayerTheLabelPodTemplatesInRunsOnOrder(t *testin
 	}}
 	r := &Runner{cfg: cfg, labels: labels.Labels{{Name: "linux"}, {Name: "gpu"}, {Name: "large"}}}
 
-	require.Equal(t, []map[string]any{{"base": true}, {"large": true}, {"gpu": true}}, r.kubernetesOptions([]string{"linux", "large", "other", "gpu", "large"}).PodTemplates)
+	require.Equal(t, []map[string]any{{"base": true}, {"gpu": true}, {"large": true}}, r.kubernetesOptions([]string{"linux", "LARGE", "other", "Gpu", "large"}).PodTemplates)
 }
 
 func TestRunnerKubernetesOptionsTransfer(t *testing.T) {
@@ -494,6 +495,18 @@ func TestRestoreCalledWorkflowContext(t *testing.T) {
 }
 
 func TestTaskLogFields(t *testing.T) {
+	logs := logtest.SetDefault(t)
+	(&Runner{client: &clientmocks.Client{AddressValue: "https://runner:password@gitea.example:3000/base/"}}).logTaskStart(
+		taskWithDefaultActionsURL("https://runner:%zz@gitea.example"), "build")
+	record := logs.LastRecord()
+	require.NotNil(t, record)
+	assert.Contains(t, record.Attrs, logging.Attr{Key: "address", Value: "https://gitea.example:3000/base/"})
+	assert.Contains(t, record.Attrs, logging.Attr{Key: "actions_url", Value: ""})
+	mirrored := &Runner{cfg: &config.Config{}, client: &clientmocks.Client{}}
+	mirrored.cfg.Runner.GithubMirror = "token@mirror.example:8443/team"
+	mirrored.logTaskStart(taskWithDefaultActionsURL("https://github.com"), "build")
+	assert.Contains(t, logs.LastRecord().Attrs, logging.Attr{Key: "actions_url", Value: "mirror.example:8443/team"})
+
 	fields := func(token string) []any {
 		taskContext, err := structpb.NewStruct(map[string]any{"repository": "owner/repo", "run_id": "159", "run_number": "14", "gitea_runtime_token": token})
 		require.NoError(t, err)

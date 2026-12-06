@@ -80,7 +80,12 @@ func (rc *RunContext) runStepContainer(ctx context.Context, stepContainer contai
 		stepContainer.Remove(),
 		stepContainer.Create(rc.Config.ContainerCapAdd, rc.Config.ContainerCapDrop),
 		stepContainer.Start(true),
-	).Finally(stepContainer.Close())(ctx)
+	).Finally(func(ctx context.Context) error { // auto-remove misses a container whose start was cancelled
+		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), jobCleanupTimeout)
+		defer cancel()
+		_ = stepContainer.Remove()(cleanupCtx)
+		return nil
+	}).Finally(stepContainer.Close())(ctx)
 }
 
 var ContainerNewContainer = container.NewContainer

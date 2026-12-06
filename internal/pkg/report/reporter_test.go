@@ -38,12 +38,13 @@ import (
 
 func TestReporter_CompositeStepResultDoesNotFinishStep(t *testing.T) {
 	reporter := &Reporter{state: &runnerv1.TaskState{}, logReplacer: strings.NewReplacer()}
-	reporter.ResetSteps(newTestSteps(1))
+	reporter.ResetSteps(append(newTestSteps(1), nil))
 	data := map[string]any{"stage": runner.StageMain, "stepNumber": 0, "stepID": []string{"0", "0"}, "raw_output": true, "stepResult": model.StepStatusFailure}
 
 	require.NoError(t, fire(reporter, logEntry{Data: data}))
 	assert.Equal(t, runnerv1.Result_RESULT_UNSPECIFIED, reporter.state.Steps[0].Result)
 
+	require.NoError(t, fire(reporter, logEntry{Data: map[string]any{"stage": runner.StageMain, "stepNumber": 1, "step": "skipped"}}))
 	delete(data, "stepID")
 	data["stepResult"] = model.StepStatusSuccess
 	require.NoError(t, fire(reporter, logEntry{Data: data}))
@@ -162,6 +163,9 @@ func TestReporter_RunDaemonClose_Race(t *testing.T) {
 	client := mocks.NewClient(t)
 	client.On("UpdateLog", mock.Anything, mock.Anything).Return(
 		func(_ context.Context, req *runnerv1.UpdateLogRequest) (*runnerv1.UpdateLogResponse, error) {
+			if !req.NoMore && req.Rows[0].Content == "row" {
+				panic("background log")
+			}
 			return &runnerv1.UpdateLogResponse{
 				AckIndex: req.Index + int64(len(req.Rows)),
 			}, nil
@@ -180,6 +184,14 @@ func TestReporter_RunDaemonClose_Race(t *testing.T) {
 	reporter.RunDaemon()
 
 	require.NoError(t, reporter.Close(nil))
+
+	r := newTestReporter(t, client, cfg)
+	r.Logf("row")
+	r.notifyState()
+	r.runDaemonLoop()
+	require.ErrorContains(t, context.Cause(r.ctx), "panic: background log")
+	assert.Equal(t, runnerv1.Result_RESULT_FAILURE, r.Result())
+	require.NoError(t, r.Close(nil))
 }
 
 func TestReporter_LogFlush(t *testing.T) {

@@ -64,6 +64,17 @@ type transferOffer struct {
 	result  chan error
 }
 
+var transferStallTimeout = 10 * time.Minute
+
+type stallWriter struct{ response http.ResponseWriter }
+
+func (w stallWriter) Write(data []byte) (int, error) {
+	if err := http.NewResponseController(w.response).SetWriteDeadline(time.Now().Add(transferStallTimeout)); err != nil {
+		return 0, err
+	}
+	return w.response.Write(data)
+}
+
 var (
 	transferServersMu sync.Mutex
 	transferServers   = map[string]*transferServer{}
@@ -146,7 +157,7 @@ func (s *transferServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.Header().Set("Content-Encoding", "gzip")
-	err := offer.write(w)
+	err := offer.write(stallWriter{w})
 	offer.result <- err
 	if err != nil {
 		panic(http.ErrAbortHandler) // a cut-off body fails the fetch, a short tar might not

@@ -72,7 +72,7 @@ func init() {
 }
 
 func TestNoWorkflowsFoundByPlanner(t *testing.T) {
-	planner, err := model.NewWorkflowPlanner("res", true)
+	planner, err := model.NewWorkflowPlanner(t.TempDir(), true)
 	assert.NoError(t, err) //nolint:testifylint // pre-existing issue from nektos/act
 
 	out := logging.Output()

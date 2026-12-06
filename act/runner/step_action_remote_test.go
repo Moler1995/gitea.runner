@@ -18,6 +18,8 @@ import (
 
 	"gitea.com/gitea/runner/act/common"
 	"gitea.com/gitea/runner/act/common/git"
+	"gitea.com/gitea/runner/act/common/logging"
+	"gitea.com/gitea/runner/act/container"
 
 	"gitea.dev/actionslib/pkg/model"
 	"github.com/stretchr/testify/assert"
@@ -112,7 +114,7 @@ func TestStepActionRemote(t *testing.T) {
 			}
 			sar.RunContext.ExprEval = sar.RunContext.NewExpressionEvaluator(ctx)
 
-			sarm.On("readAction", sar.Step, actionDir, "", mock.Anything, mock.Anything).Return(&model.Action{}, nil)
+			sarm.On("readAction", sar.Step, actionDir, "", mock.Anything).Return(&model.Action{}, nil)
 			if tt.status != model.StepStatusSkipped {
 				sarm.On("runAction", sar).Return(func(_ctx context.Context) error { return tt.runError })
 
@@ -152,33 +154,65 @@ func TestStepActionRemotePrepare(t *testing.T) {
 	var fetched, read []string
 	setFetch(t, func(_ctx context.Context, input git.NewGitCloneExecutorInput) (string, string, error) {
 		fetched = append(fetched, input.URL+"@"+input.Ref)
+		wantToken := ""
+		if input.URL == "https://gitea.example/owner/workflow" {
+			wantToken = "job-token"
+		}
+		assert.Equal(t, wantToken, input.Token)
 		if input.Ref == "missing" {
 			return "", "", assert.AnError
 		}
 		return filepath.Join(input.Dir, "commit"), "sha-" + input.Ref, nil
 	})
 	newJob := func(instance string) *RunContext {
-		return &RunContext{
-			Config:       &Config{GitHubInstance: instance, ActionCacheDir: t.TempDir(), PresetGitHubContext: &model.GithubContext{}},
-			Run:          &model.Run{JobID: "1", Workflow: &model.Workflow{Jobs: map[string]*model.Job{"1": {}}}},
-			JobContainer: &jobContainerMock{},
-		}
+		rc := makeTestRC(t, "{}")
+		rc.Config.GitHubInstance, rc.Config.ActionCacheDir = instance, t.TempDir()
+		return rc
 	}
 	prepare := func(rc *RunContext, uses string) (*stepActionRemote, error) {
-		sar := &stepActionRemote{Step: &model.Step{Uses: uses}, RunContext: rc, readAction: func(_ctx context.Context, _step *model.Step, _actionDir, actionPath string, _readFile actionYamlReader, _writeFile fileWriter) (*model.Action, error) {
+		sar := &stepActionRemote{Step: &model.Step{Uses: uses}, RunContext: rc, readAction: func(_ctx context.Context, _step *model.Step, _actionDir, actionPath string, _readFile actionYamlReader) (*model.Action, error) {
 			read = append(read, actionPath)
 			return &model.Action{}, nil
 		}}
 		return sar, sar.prepareActionExecutor()(t.Context())
 	}
 
-	job := newJob("https://github.com")
+	job := newJob("https://gitea.example")
+	job.Config.DefaultActionInstance = "github.com"
+	job.Config.PresetGitHubContext = &model.GithubContext{Repository: "owner/workflow", Sha: "workflow-sha", Token: "job-token"}
+	job.Config.Secrets = map[string]string{"checkout": "https://github.com/actions/checkout@v1"}
+	job.JobContainer = &container.HostEnvironment{ActPath: t.TempDir()}
+	job.Env["GITHUB_ACTION_REPOSITORY"], job.Env["GITHUB_ACTION_REF"] = "other/repo", "other-ref"
+	workflow := newRemotePreparers(job, "$/build")
+	require.NoError(t, printPrepareActions(job, workflow)(t.Context()))
+
+	const checkoutUses = "${{ github.action_repository || secrets.checkout }}"
+	checkout, err := prepare(job, checkoutUses)
+	require.NoError(t, err)
 	restore, err := prepare(job, "org/repo/restore@v1")
 	require.NoError(t, err)
 	root, err := prepare(job, "org/repo@v1")
 	require.NoError(t, err)
-	nested, err := prepare(&RunContext{Config: job.Config, Run: job.Run, JobContainer: job.JobContainer, Parent: job, Env: map[string]string{"GITHUB_ACTION_REPOSITORY": "org/repo", "GITHUB_ACTION_REF": "v1"}}, "$/save")
-	require.NoError(t, err)
+	root.env = job.Env
+	root.action.Runs.Steps = []model.Step{{Uses: "${{ github.action_repository }}/save@${{ github.action_ref }}"}}
+	require.NoError(t, os.MkdirAll(filepath.Join(root.actionDir, "save"), 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(root.actionDir, "save", "action.yml"), []byte("runs: {using: composite, steps: [{uses: \"$/restore\"}, {uses: \"self:owner/workflow/build@workflow-sha\"}]}"), 0o600))
+	for _, actionDir := range []string{filepath.Join(root.actionDir, "restore"), filepath.Join(workflow[0].(*stepActionRemote).actionDir, "build")} {
+		require.NoError(t, os.MkdirAll(actionDir, 0o755))
+		require.NoError(t, os.WriteFile(filepath.Join(actionDir, "action.yml"), []byte("runs: {using: node24, main: index.js}"), 0o600))
+	}
+	composite := root.getCompositeRunContext(t.Context(), nil)
+	require.NoError(t, root.compositeSteps.pre(t.Context()))
+	local := &stepActionLocal{Step: &model.Step{Uses: "./local"}, RunContext: composite, action: &model.Action{Runs: model.ActionRuns{Steps: []model.Step{{Uses: "$/build"}}}}}
+	local.getCompositeRunContext(t.Context(), nil)
+	require.NoError(t, local.compositeSteps.pre(t.Context()))
+	delete(job.Config.Secrets, "checkout")
+	job.Config.BindWorkdir = true
+	var log strings.Builder
+	ctx := common.WithLogger(t.Context(), logging.New(newJobLogHandler(&log, cyan)).With("job", "test"))
+	require.NoError(t, checkout.pre()(ctx))
+	require.NoError(t, checkout.main()(ctx))
+	assert.Contains(t, log.String(), "::group::Run "+checkoutUses)
 	other, err := prepare(job, "org/repo@v2")
 	require.NoError(t, err)
 	_, err = prepare(newJob("gitea.example"), "org/repo@v1")
@@ -188,10 +222,9 @@ func TestStepActionRemotePrepare(t *testing.T) {
 		require.ErrorIs(t, err, assert.AnError)
 	}
 
-	assert.Equal(t, []string{"https://github.com/org/repo@v1", "https://github.com/org/repo@v2", "https://gitea.example/org/repo@v1", "https://github.com/org/repo@missing"}, fetched)
-	assert.Equal(t, []string{"restore", "", "save", "", ""}, read)
+	assert.Equal(t, []string{"https://gitea.example/owner/workflow@workflow-sha", "https://github.com/org/repo@v1", "https://github.com/org/repo@v2", "https://gitea.example/org/repo@v1", "https://github.com/org/repo@missing"}, fetched)
+	assert.Equal(t, []string{"restore", "", "", ""}, read)
 	assert.Equal(t, root.actionDir, restore.actionDir)
-	assert.Equal(t, root.actionDir, nested.actionDir)
 	assert.NotEqual(t, root.actionDir, other.actionDir)
 
 	reference, sha := restore.actionDownloadInfo()
@@ -203,6 +236,20 @@ func TestStepActionRemotePrepare(t *testing.T) {
 	_, restoreContainerDir := getContainerActionPaths(restore)
 	assert.NotEqual(t, path.Dir(rootContainerDir), path.Dir(restoreContainerDir))
 	assert.Equal(t, "restore", path.Base(restoreContainerDir))
+
+	require.NoError(t, os.Symlink(filepath.Join(job.Config.ActionCacheDir, "action.yml"), filepath.Join(root.actionDir, "action.yml")))
+	root.action, root.readAction = nil, readActionImpl
+	require.ErrorContains(t, root.prepareActionExecutor()(t.Context()), "path escapes")
+
+	callee := git.NewGitCloneExecutorInput{URL: "https://workflow.example/base/other/callee", Ref: "callee-sha"}
+	called := &RunContext{Run: job.Run, Config: job.Config, caller: &caller{checkout: callee}}
+	setFetch(t, func(_ctx context.Context, input git.NewGitCloneExecutorInput) (string, string, error) {
+		assert.Equal(t, callee.URL, input.URL)
+		assert.Equal(t, callee.Ref, input.Ref)
+		assert.Empty(t, input.Token)
+		return "", "", assert.AnError
+	})
+	require.ErrorIs(t, printPrepareActions(called, newRemotePreparers(called, "$/build"))(t.Context()), assert.AnError)
 }
 
 func TestStepActionRemotePreCleanup(t *testing.T) {
@@ -249,20 +296,12 @@ func TestStepActionRemotePreCleanup(t *testing.T) {
 			cm.AssertExpectations(t)
 		})
 	}
-
-	skippedComposite := &stepActionRemote{
-		Step:           &model.Step{ID: "step"},
-		RunContext:     &RunContext{StepResults: map[string]*model.StepResult{"step": {Conclusion: model.StepStatusSkipped}}},
-		action:         &model.Action{Runs: model.ActionRuns{Using: "composite"}},
-		preStepStarted: true,
-	}
-	assert.False(t, shouldRunPostStep(skippedComposite)(t.Context()))
 }
 
 func Test_newRemoteAction(t *testing.T) {
 	check := func(action string, want *remoteAction, wantCloneURL string) {
 		t.Run(action, func(t *testing.T) {
-			got, _ := newRemoteAction(action, nil, "gitea.example.com")
+			got, _ := newRemoteAction(action, nil, "gitea.example.com", nil)
 			assert.Equalf(t, want, got, "newRemoteAction(%v)", action)
 			cloneURL := ""
 			if got != nil {
@@ -281,29 +320,24 @@ func Test_newRemoteAction(t *testing.T) {
 				cmp.Or(instance, "https://github.com")+"/actions/"+repository.name)
 		}
 	}
-	for _, action := range []string{"./.github/actions/my-action", "docker://alpine:3.8", "ssh://gitea.com/onlyonesegment@main"} {
+	for _, action := range []string{"./.github/actions/my-action", "docker://alpine:3.8", "ssh://gitea.com/onlyonesegment@main", "org/repo/../build@v1"} {
 		check(action, nil, "")
 	}
-	check("self:owner/repo/sub@v1", &remoteAction{URL: "https://gitea.example.com", Org: "owner", Repo: "repo", Path: "sub", Ref: "v1"},
+	check("self:owner/repo//sub@v1", &remoteAction{URL: "https://gitea.example.com", Org: "owner", Repo: "repo", Path: "sub", Ref: "v1"},
 		"https://gitea.example.com/owner/repo")
-	_, err := newRemoteAction("self:owner/repo@v1", nil, "")
+	_, err := newRemoteAction("self:owner/repo@v1", nil, "", nil)
 	require.ErrorContains(t, err, "without a Gitea instance")
 }
 
 func mustNewRemoteAction(t *testing.T, uses string) *remoteAction {
 	t.Helper()
-	action, err := newRemoteAction(uses, nil, "")
+	action, err := newRemoteAction(uses, nil, "", nil)
 	require.NoError(t, err)
 	return action
 }
 
 func Test_newRemoteActionSelfRepo(t *testing.T) {
 	workflow := &model.GithubContext{
-		ServerURL:  "https://gitea.example.com",
-		Repository: "owner/workflow-repo",
-		Sha:        "abc123",
-	}
-	composite := &model.GithubContext{
 		ServerURL:        "https://gitea.example.com",
 		Repository:       "owner/workflow-repo",
 		Sha:              "abc123",
@@ -328,23 +362,11 @@ func Test_newRemoteActionSelfRepo(t *testing.T) {
 				Ref:  "abc123",
 			},
 		},
-		{
-			name:   "inside a composite resolves to the enclosing action",
-			action: "$/.gitea/actions/build",
-			github: composite,
-			want: &remoteAction{
-				URL:  "https://gitea.example.com",
-				Org:  "other",
-				Repo: "action-repo",
-				Path: ".gitea/actions/build",
-				Ref:  "v1",
-			},
-		},
 		{name: "unknown instance", action: "$/.gitea/actions/build", github: &model.GithubContext{Repository: "owner/workflow-repo", Sha: "abc123"}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got, _ := newRemoteAction(tt.action, tt.github, "")
+			got, _ := newRemoteAction(tt.action, tt.github, "", nil)
 			assert.Equal(t, tt.want, got)
 		})
 	}
@@ -499,7 +521,7 @@ func TestStepActionRemoteCloneTokenSurvivesNilSecrets(t *testing.T) {
 			}
 			sar.RunContext.ExprEval = sar.RunContext.NewExpressionEvaluator(ctx)
 
-			sarm.On("readAction", sar.Step, actionDir, "", mock.Anything, mock.Anything).Return(&model.Action{}, nil)
+			sarm.On("readAction", sar.Step, actionDir, "", mock.Anything).Return(&model.Action{}, nil)
 
 			err := printPrepareActions(sar.RunContext, []actionPreparer{sar})(ctx)
 			require.NoError(t, err)

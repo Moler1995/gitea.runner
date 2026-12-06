@@ -50,7 +50,8 @@ const (
 	// runner has not looked at, and is left alone.
 	artifactRefusal = "GHESNotSupportedError"
 
-	maxBundleSize = 64 << 20
+	maxBundleSize        = 64 << 20
+	maxPatchedActionSize = 256 << 20
 )
 
 var (
@@ -126,13 +127,18 @@ func actionScriptPaths(checkout, dir string, action *model.Action) []string {
 }
 
 // patchedScripts returns the scripts needing the edit, patched, to copy over the job container's copy.
-func patchedScripts(ctx context.Context, checkout string, scripts []string) []*container.FileEntry {
+func patchedScripts(ctx context.Context, checkout string, scripts []string, remaining int) []*container.FileEntry {
 	var patched []*container.FileEntry
 	for _, script := range scripts {
 		body, mode, err := patchedScript(filepath.Join(checkout, script))
-		if err != nil {
+		switch {
+		case err != nil:
 			common.Logger(ctx).Warnf("actions toolkit: %s left unpatched: %v", script, err)
-		} else if body != nil {
+		case len(body) > remaining:
+			common.Logger(ctx).Warnf("actions toolkit: patch size limit reached, remaining scripts left unpatched")
+			return patched
+		case body != nil:
+			remaining -= len(body)
 			patched = append(patched, &container.FileEntry{Name: filepath.ToSlash(script), Mode: int64(mode), Body: string(body)})
 		}
 	}

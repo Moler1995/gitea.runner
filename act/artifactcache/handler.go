@@ -16,6 +16,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"net/http/httputil"
@@ -59,6 +60,7 @@ type credKey struct{}
 type JobCredential struct {
 	Repo string `json:"repo"`
 
+	ExpiresAt  int64  `json:"expires_at,omitzero"`
 	Ref        string `json:"ref"`
 	BaseRef    string `json:"base_ref"`
 	DefaultRef string `json:"default_ref"`
@@ -77,14 +79,13 @@ func (cred JobCredential) owns(cache *Cache) bool {
 	return cache.Repo == cred.Repo && cache.Ref == cred.Ref
 }
 
-// credEntry holds a registered job's credential along with an active
-// registration count. RegisterJob is reference-counted so that if two tasks
-// briefly share an ACTIONS_RUNTIME_TOKEN — e.g. a runner that retries a task
-// after a crash before the old registration is revoked — the first task's
-// revoker does not cut the second task's auth out from under it.
 type credEntry struct {
-	cred JobCredential
-	refs int
+	cred    JobCredential
+	expires []int64
+}
+
+func (entry *credEntry) valid(now int64) bool {
+	return entry != nil && slices.ContainsFunc(entry.expires, func(end int64) bool { return end == 0 || end > now })
 }
 
 type Handler struct {
@@ -266,6 +267,7 @@ func (h *Handler) serve(port uint16, handler http.Handler) error {
 	h.port = addr.Port
 	server := &http.Server{
 		ReadHeaderTimeout: 2 * time.Second,
+		IdleTimeout:       time.Minute,
 		Handler:           handler,
 	}
 	go func() {
@@ -344,58 +346,48 @@ func (h *Handler) baseURL(cred JobCredential) string {
 	return h.ExternalURL()
 }
 
-// RegisterJob makes token a valid bearer credential for cache requests from
-// the given repository and returns a function that removes it. The runner
-// calls this at job start and defers the returned func so that the credential
-// is only accepted while the job is running.
-//
-// Registrations are reference-counted: if a token is already registered, the
-// credential it was registered with is kept and the refcount is incremented.
-// The entry is removed only when every revoker returned by RegisterJob has
-// been called.
-// This keeps a stray re-registration from silently revoking a live job.
 func (h *Handler) RegisterJob(token string, cred JobCredential) func() {
 	if h == nil || token == "" {
 		return func() {}
 	}
 	h.credMu.Lock()
-	if existing, ok := h.creds[token]; ok {
-		existing.refs++
-	} else {
-		h.creds[token] = &credEntry{
-			cred: cred,
-			refs: 1,
-		}
+	defer h.credMu.Unlock()
+	now := time.Now().Unix()
+	maps.DeleteFunc(h.creds, func(_key string, entry *credEntry) bool { return !entry.valid(now) })
+	if h.creds[token] == nil {
+		h.creds[token] = &credEntry{cred: cred}
 	}
-	h.credMu.Unlock()
-	return func() { h.RevokeJob(token) }
+	h.creds[token].expires = append(h.creds[token].expires, cred.ExpiresAt)
+	return func() { h.revokeJob(token, cred.ExpiresAt) }
 }
 
-// RevokeJob explicitly revokes one registration of token, mirroring one call
-// of the closure returned by RegisterJob. Used by the control-plane endpoint
-// so a remote runner can revoke without holding the closure.
 func (h *Handler) RevokeJob(token string) {
+	h.revokeJob(token, -1)
+}
+
+func (h *Handler) revokeJob(token string, expiresAt int64) {
 	if h == nil || token == "" {
 		return
 	}
 	h.credMu.Lock()
-	if entry, ok := h.creds[token]; ok {
-		entry.refs--
-		if entry.refs <= 0 {
+	defer h.credMu.Unlock()
+	if entry := h.creds[token]; entry != nil {
+		if index := slices.IndexFunc(entry.expires, func(end int64) bool { return expiresAt < 0 || end == expiresAt }); index >= 0 {
+			entry.expires = slices.Delete(entry.expires, index, index+1)
+		}
+		if len(entry.expires) == 0 {
 			delete(h.creds, token)
 		}
 	}
-	h.credMu.Unlock()
 }
 
 func (h *Handler) lookupCredential(token string) (JobCredential, bool) {
 	h.credMu.RLock()
-	entry, ok := h.creds[token]
-	h.credMu.RUnlock()
-	if !ok {
-		return JobCredential{}, false
+	defer h.credMu.RUnlock()
+	if entry := h.creds[token]; entry.valid(time.Now().Unix()) {
+		return entry.cred, true
 	}
-	return entry.cred, true
+	return JobCredential{}, false
 }
 
 // loadOrCreateSecret returns the 32-byte HMAC signing key for artifact URLs,
@@ -690,9 +682,8 @@ func (h *Handler) find(w http.ResponseWriter, r *http.Request) {
 		h.responseJSON(w, r, 500, err)
 		return
 	}
-	defer db.Close()
-
 	cache, err := h.lookupCache(db, cred, keys, version)
+	db.Close()
 	if err != nil {
 		h.responseJSON(w, r, 500, err)
 		return
@@ -735,12 +726,12 @@ func (h *Handler) lookupCache(db *cacheDB, cred JobCredential, keys []string, ve
 func (h *Handler) reserve(w http.ResponseWriter, r *http.Request) {
 	cred := credFromContext(r.Context())
 	api := &Request{}
-	if err := json.UnmarshalRead(r.Body, api); err != nil {
+	if err := json.UnmarshalRead(http.MaxBytesReader(w, r.Body, miB), api); err != nil {
 		h.responseJSON(w, r, 400, err)
 		return
 	}
 
-	cache := &Cache{Repo: cred.Repo, Ref: cred.Ref, Key: api.Key, Version: api.Version, Size: api.Size}
+	cache := &Cache{Repo: cred.Repo, Ref: cred.Ref, Key: api.Key, Version: api.Version, Size: api.Size, Owner: "v1:" + hashedToken(bearerToken(r))}
 	if cache.Size == 0 {
 		cache.Size = -1
 	}
@@ -751,6 +742,15 @@ func (h *Handler) reserve(w http.ResponseWriter, r *http.Request) {
 	}
 	defer db.Close()
 
+	for _, complete := range []bool{true, false} {
+		if existing, err := findExactCache(db, cred, api.Key, api.Version, complete); err != nil {
+			h.responseJSON(w, r, 500, err)
+			return
+		} else if existing != nil && !h.discardStalled(db, existing) {
+			h.responseJSON(w, r, http.StatusConflict, map[string]string{"message": "cache already reserved"})
+			return
+		}
+	}
 	now := time.Now()
 	cache.CreatedAt = now.Unix()
 	cache.CreatedAtNanos = now.Nanosecond()
@@ -764,9 +764,29 @@ func (h *Handler) reserve(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func (h *Handler) discardStalled(db *cacheDB, cache *Cache) bool {
+	return !cache.Complete && cache.UsedAt <= time.Now().Add(-uploadStallTimeout).Unix() && h.removeBlob(cache) && h.deleteEntries(db, cache)
+}
+
+func (h *Handler) reservedCache(w http.ResponseWriter, r *http.Request, db *cacheDB, id int64) *Cache {
+	cache, err := db.get(uint64(id))
+	switch {
+	case errors.Is(err, errCacheNotFound):
+		h.responseJSON(w, r, 400, fmt.Errorf("cache %d: not reserved", id))
+	case err != nil:
+		h.responseJSON(w, r, 500, err)
+	case !credFromContext(r.Context()).owns(cache) || cache.Owner != "v1:"+hashedToken(bearerToken(r)):
+		h.responseJSON(w, r, 403, fmt.Errorf("cache %d: forbidden", id))
+	case cache.Complete:
+		h.responseJSON(w, r, 400, fmt.Errorf("cache %v %q: already complete", cache.ID, cache.Key))
+	default:
+		return cache
+	}
+	return nil
+}
+
 // PATCH /_apis/artifactcache/caches/:id
 func (h *Handler) upload(w http.ResponseWriter, r *http.Request) {
-	cred := credFromContext(r.Context())
 	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
 	if err != nil {
 		h.responseJSON(w, r, 400, err)
@@ -779,23 +799,8 @@ func (h *Handler) upload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer db.Close()
-	cache, err := db.get(uint64(id))
-	if err != nil {
-		if errors.Is(err, errCacheNotFound) {
-			h.responseJSON(w, r, 400, fmt.Errorf("cache %d: not reserved", id))
-			return
-		}
-		h.responseJSON(w, r, 500, err)
-		return
-	}
-
-	if !cred.owns(cache) {
-		h.responseJSON(w, r, 403, fmt.Errorf("cache %d: forbidden", id))
-		return
-	}
-
-	if cache.Complete {
-		h.responseJSON(w, r, 400, fmt.Errorf("cache %v %q: already complete", cache.ID, cache.Key))
+	cache := h.reservedCache(w, r, db, id)
+	if cache == nil {
 		return
 	}
 	db.Close()
@@ -815,7 +820,6 @@ func (h *Handler) upload(w http.ResponseWriter, r *http.Request) {
 
 // POST /_apis/artifactcache/caches/:id
 func (h *Handler) commit(w http.ResponseWriter, r *http.Request) {
-	cred := credFromContext(r.Context())
 	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
 	if err != nil {
 		h.responseJSON(w, r, 400, err)
@@ -839,23 +843,8 @@ func (h *Handler) commit(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer db.Close()
-	cache, err := db.get(uint64(id))
-	if err != nil {
-		if errors.Is(err, errCacheNotFound) {
-			h.responseJSON(w, r, 400, fmt.Errorf("cache %d: not reserved", id))
-			return
-		}
-		h.responseJSON(w, r, 500, err)
-		return
-	}
-
-	if !cred.owns(cache) {
-		h.responseJSON(w, r, 403, fmt.Errorf("cache %d: forbidden", id))
-		return
-	}
-
-	if cache.Complete {
-		h.responseJSON(w, r, 400, fmt.Errorf("cache %v %q: already complete", cache.ID, cache.Key))
+	cache := h.reservedCache(w, r, db, id)
+	if cache == nil {
 		return
 	}
 
@@ -1044,11 +1033,6 @@ type internalRegisterBody struct {
 	JobCredential
 }
 
-type internalRevokeBody struct {
-	Token string `json:"token"`
-}
-
-// POST /_internal/register
 // ResultsURL is what a job registered with cred should be given as ACTIONS_RESULTS_URL, or "" when
 // the credential names no instance to forward the artifact half to.
 func (h *Handler) ResultsURL(cred JobCredential) string {
@@ -1058,6 +1042,7 @@ func (h *Handler) ResultsURL(cred JobCredential) string {
 	return h.baseURL(cred)
 }
 
+// POST /_internal/register
 func (h *Handler) internalRegister(w http.ResponseWriter, r *http.Request) {
 	var body internalRegisterBody
 	if err := json.UnmarshalRead(r.Body, &body); err != nil {
@@ -1074,7 +1059,7 @@ func (h *Handler) internalRegister(w http.ResponseWriter, r *http.Request) {
 
 // POST /_internal/revoke
 func (h *Handler) internalRevoke(w http.ResponseWriter, r *http.Request) {
-	var body internalRevokeBody
+	var body internalRegisterBody
 	if err := json.UnmarshalRead(r.Body, &body); err != nil {
 		h.responseJSON(w, r, http.StatusBadRequest, err)
 		return
@@ -1083,7 +1068,7 @@ func (h *Handler) internalRevoke(w http.ResponseWriter, r *http.Request) {
 		h.responseJSON(w, r, http.StatusBadRequest, errors.New("token is required"))
 		return
 	}
-	h.RevokeJob(body.Token)
+	h.revokeJob(body.Token, cmp.Or(body.ExpiresAt, -1))
 	h.responseJSON(w, r, http.StatusOK)
 }
 
@@ -1212,8 +1197,7 @@ func (h *Handler) insertCache(db *cacheDB, cache *Cache) error {
 // touchCache stamps UsedAt so gcCache does not reap an entry mid-upload. With requireIncomplete
 // it also refuses an entry that is already complete, which is what the v2 blob route needs: its
 // upload URL outlives the finalize call, and overwriting a finished entry would leave the blob
-// other jobs restore no longer matching its recorded size. An entry missing from the store is
-// accepted, since the signature proves the id was handed out.
+// other jobs restore no longer matching its recorded size.
 func (h *Handler) touchCache(id uint64, requireIncomplete bool) error {
 	db, err := h.openDB()
 	if err != nil {
@@ -1529,7 +1513,7 @@ func (h *Handler) deleteEntries(db *cacheDB, caches ...*Cache) bool {
 		return false
 	}
 	for _, cache := range caches {
-		h.logger.Infof("deleted cache: %+v", cache)
+		h.logger.Infof("deleted cache %d", cache.ID)
 	}
 	return true
 }

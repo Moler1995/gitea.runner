@@ -80,7 +80,7 @@ func (c *caller) loadReusableWorkflow(ctx context.Context, instance, uses string
 			c.checkout.OfflineMode = true
 		}
 	}
-	file, err := os.Open(filepath.Join(cmp.Or(c.checkout.Dir, rc.Config.Workdir), workflow.Path))
+	file, err := os.OpenInRoot(cmp.Or(c.checkout.Dir, rc.Config.Workdir, "."), workflow.Path)
 	if err != nil {
 		return nil, err
 	}
@@ -155,6 +155,7 @@ func (c Config) withInstanceAuth(input git.NewGitCloneExecutorInput, token strin
 	if err != nil || !onInstanceHost(u.Host, c.GitHubInstance, c.trustedActionInstance()) {
 		return input
 	}
+	input.VerifyRead = true
 	input.ClientCertFile, input.ClientKeyFile = c.ClientCertFile, c.ClientKeyFile
 	if onInstanceHost(u.Host, c.GitHubInstance) {
 		input.InsecureSkipTLS, input.CAFile, input.Transport = c.InsecureSkipTLS, c.CAFile, c.InstanceTransport

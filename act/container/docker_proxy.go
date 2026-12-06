@@ -296,6 +296,7 @@ func StartDockerProxy(daemonSocket, dir, job string) (*DockerProxy, error) {
 	proxy := &DockerProxy{Socket: socket}
 	streams, cancelStreams := context.WithCancel(context.Background())
 	creates, cancelCreates := context.WithCancel(context.Background())
+	createSlots := make(chan struct{}, 4)
 	var admission sync.Mutex
 	var handlers sync.WaitGroup
 	server := &http.Server{ReadHeaderTimeout: 30 * time.Second, ConnContext: func(ctx context.Context, conn net.Conn) context.Context {
@@ -313,6 +314,18 @@ func StartDockerProxy(daemonSocket, dir, job string) (*DockerProxy, error) {
 		creating := r.Method == http.MethodPost && createPath.MatchString(r.URL.Path)
 		parent, lifetime := r.Context(), streams
 		if creating {
+			select {
+			case createSlots <- struct{}{}:
+				defer func() { <-createSlots }()
+			case <-parent.Done():
+			case <-streams.Done():
+				_ = http.NewResponseController(w).SetReadDeadline(time.Now())
+				http.Error(w, "docker proxy is closing", http.StatusServiceUnavailable)
+				return
+			}
+			if parent.Err() != nil {
+				return
+			}
 			parent, lifetime = context.WithoutCancel(parent), creates
 		}
 		ctx, cancel := context.WithCancel(parent)

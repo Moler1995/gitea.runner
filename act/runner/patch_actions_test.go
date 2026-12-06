@@ -197,6 +197,7 @@ func TestPatchedScriptIsIdempotent(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, gateOpened(string(patched)))
 
+	require.Len(t, patchedScripts(t.Context(), filepath.Dir(script), []string{"index.js", "index.js"}, 2*len(patched)-1), 1)
 	require.NoError(t, os.WriteFile(script, patched, 0o600))
 	again, _, err := patchedScript(script)
 	require.NoError(t, err)

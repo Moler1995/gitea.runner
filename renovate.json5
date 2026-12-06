@@ -7,7 +7,7 @@
     {
       "customType": "regex",
       "managerFilePatterns": ["/^act/runner/node\\.go$/"],
-      "matchStrings": ['// renovate: datasource=(?<datasource>\\S+)\\s+\\{[^\\n]*"(?<depName>[a-z]+-[a-z0-9]+)", "(?<currentValue>[0-9.]+)", "(?<currentDigest>[a-f0-9]{64})"\\}'],
+      "matchStrings": ['// renovate: datasource=(?<datasource>custom\\.(?<depName>\\S+))\\s+\\{[^\\n]*"(?<packageName>[a-z]+-[a-z0-9]+)", "(?<currentValue>[0-9.]+)", "(?<currentDigest>[a-f0-9]{64})"\\}'],
     },
   ],
   "customDatasources": {

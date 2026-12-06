@@ -422,10 +422,15 @@ func (r *Runner) kubernetesOptions(runsOn []string) container.KubernetesOptions 
 			Host: transfer.Host, Port: transfer.Port, Image: transfer.Image, Fallback: transfer.Mode == config.KubernetesTransferModeAuto,
 		}
 	}
-	names := r.labels.Names()
-	for index, name := range runsOn {
-		if template, ok := r.cfg.Kubernetes.PodTemplates[name]; ok && slices.Contains(names, name) && !slices.Contains(runsOn[:index], name) {
+	var applied []string
+	for _, name := range runsOn {
+		label := r.labels.Lookup(name)
+		if label == nil || slices.Contains(applied, label.Name) || label.Name != name && slices.Contains(runsOn, label.Name) { // an exactly named entry keeps its place
+			continue
+		}
+		if template, ok := r.cfg.Kubernetes.PodTemplates[label.Name]; ok {
 			options.PodTemplates = append(options.PodTemplates, template)
+			applied = append(applied, label.Name)
 		}
 	}
 	return options
@@ -443,6 +448,23 @@ func (r *Runner) fallbackPlatform(ctx context.Context) string {
 		return r.cfg.Runner.DefaultImage
 	}
 	return labels.SelfHostedPlatform
+}
+
+func (r *Runner) logTaskStart(task *runnerv1.Task, jobID string) {
+	withoutUserinfo := func(raw string) string {
+		if !strings.Contains(raw, "://") {
+			raw = "//" + raw // a mirror may be configured without a scheme
+		}
+		parsed, err := url.Parse(raw)
+		if err != nil || parsed.Host == "" {
+			return ""
+		}
+		parsed.User = nil
+		return strings.TrimPrefix(parsed.String(), "//")
+	}
+	logging.With(taskLogFields(task, jobID)...).
+		With("actions_url", withoutUserinfo(r.getDefaultActionsURL(task)), "address", withoutUserinfo(r.client.Address())).
+		Info("task started")
 }
 
 func (r *Runner) run(ctx context.Context, task *runnerv1.Task, reporter *report.Reporter) (err error) {
@@ -464,9 +486,7 @@ func (r *Runner) run(ctx context.Context, task *runnerv1.Task, reporter *report.
 	if err != nil {
 		return err
 	}
-	logging.With(taskLogFields(task, jobID)...).
-		With("actions_url", r.getDefaultActionsURL(task), "address", r.client.Address()).
-		Info("task started")
+	r.logTaskStart(task, jobID)
 
 	plan, err := model.CombineWorkflowPlanner(workflow).PlanJob(jobID)
 	if err != nil {
@@ -731,6 +751,7 @@ func (r *Runner) registerCacheForTask(token string, cred artifactcache.JobCreden
 	}
 	cred.Results = r.envs["ACTIONS_RESULTS_URL"] // the instance as the job would reach it
 	cred.InsecureTLS = r.cfg.Runner.Insecure
+	cred.ExpiresAt = time.Now().Add(r.cfg.Runner.Timeout + 5*time.Minute).Unix()
 	revoke := r.cacheHandler.RegisterJob(token, cred)
 	if r.cfg.Cache.ExternalServer != "" {
 		revokeLocal, revokeExternal := revoke, r.registerExternalCacheJob(token, cred, reporter)
@@ -780,19 +801,19 @@ func (r *Runner) registerExternalCacheJob(token string, cred artifactcache.JobCr
 		Token string `json:"token"`
 		artifactcache.JobCredential
 	}{token, cred}); err != nil {
-		logging.Warnf("cache external_server register failed (%s): %v", base, err)
+		message := fmt.Sprintf("cache external_server register failed (%s): %v", hostOf(base), err)
+		logging.Warn(message)
 		if reporter != nil {
-			reporter.Logf("::warning::%s", runner.EscapeCommandData(fmt.Sprintf(
-				"cache external_server register failed (%s): %v — cache requests from this job will be unauthenticated and likely return 401", base, err)))
+			reporter.Logf("::warning::%s", runner.EscapeCommandData(message+" — cache requests from this job will be unauthenticated and likely return 401"))
 		}
 	}
 	return func() {
 		if err := postInternalCache(base+"/_internal/revoke", r.cfg.Cache.ExternalSecret,
-			map[string]any{"token": token}); err != nil {
-			logging.Warnf("cache external_server revoke failed (%s): %v", base, err)
+			map[string]any{"token": token, "expires_at": cred.ExpiresAt}); err != nil {
+			message := fmt.Sprintf("cache external_server revoke failed (%s): %v", hostOf(base), err)
+			logging.Warn(message)
 			if reporter != nil {
-				reporter.Logf("::warning::%s", runner.EscapeCommandData(fmt.Sprintf(
-					"cache external_server revoke failed (%s): %v", base, err)))
+				reporter.Logf("::warning::%s", runner.EscapeCommandData(message))
 			}
 		}
 	}
@@ -805,14 +826,14 @@ func postInternalCache(url, secret string, body any) error {
 	}
 	req, err := http.NewRequest(http.MethodPost, url, bytes.NewReader(buf))
 	if err != nil {
-		return err
+		return errors.Unwrap(err) // the cause without the URL, which may carry credentials
 	}
 	req.Header.Set("Authorization", "Bearer "+secret)
 	req.Header.Set("Content-Type", "application/json")
 	client := &http.Client{Timeout: 5 * time.Second}
 	resp, err := client.Do(req)
 	if err != nil {
-		return err
+		return errors.Unwrap(err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode/100 != 2 {

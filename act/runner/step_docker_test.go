@@ -5,9 +5,11 @@
 package runner
 
 import (
+	"context"
 	"errors"
 	"slices"
 	"testing"
+	"time"
 
 	"gitea.com/gitea/runner/act/container"
 
@@ -62,7 +64,7 @@ func TestStepDockerMain(t *testing.T) {
 
 	cm.On("Create", []string(nil), []string(nil)).Return(noopExecutor)
 
-	cm.On("Start", true).Return(noopExecutor)
+	cm.On("Start", true).Return(noopExecutor).Once()
 
 	cm.On("Close").Return(noopExecutor)
 
@@ -80,9 +82,41 @@ func TestStepDockerMain(t *testing.T) {
 	assert.Empty(t, input.Password)
 	assert.True(t, input.AutoRemove)
 
+	cm.On("Start", true).Return(func(context.Context) error { return container.ExitCodeError(1) })
+	require.Equal(t, container.ExitCodeError(1), sd.runUsesContainer(ctx))
 	cm.AssertExpectations(t)
 	ContainerNewContainer = func(_input *container.NewContainerInput) container.ExecutionsEnvironment { return nil }
 	require.ErrorIs(t, sd.runUsesContainer(ctx), errors.ErrUnsupported)
+}
+
+func TestStepDockerCancelledAfterCreate(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	cm := &containerMock{}
+	cm.On("Pull", false).Return(noopExecutor)
+	cm.On("Remove").Return(noopExecutor).Once()
+	cm.On("Create", []string(nil), []string(nil)).Return(func(context.Context) error {
+		cancel()
+		return nil
+	})
+	cm.On("Start", true).Return(noopExecutor)
+	var cleanup []string
+	cm.On("Remove").Return(func(cleanupCtx context.Context) error {
+		require.NoError(t, cleanupCtx.Err())
+		deadline, ok := cleanupCtx.Deadline()
+		require.True(t, ok)
+		assert.LessOrEqual(t, time.Until(deadline), jobCleanupTimeout)
+		cleanup = append(cleanup, "remove")
+		return assert.AnError
+	}).Once()
+	cm.On("Close").Return(func(context.Context) error {
+		cleanup = append(cleanup, "close")
+		return nil
+	})
+	err := (&RunContext{Config: &Config{}}).runStepContainer(ctx, cm, nil, false)
+	require.ErrorIs(t, err, context.Canceled)
+	require.NotErrorIs(t, err, assert.AnError)
+	assert.Equal(t, []string{"remove", "close"}, cleanup)
 }
 
 func TestStepDockerNewStepContainer(t *testing.T) {

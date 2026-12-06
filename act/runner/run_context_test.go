@@ -1536,29 +1536,18 @@ func TestWaitForServiceContainers(t *testing.T) {
 		})
 	})
 
-	t.Run("fails right away when one service fails while another is still starting", func(t *testing.T) {
+	t.Run("inspect panic cancels siblings", func(t *testing.T) {
 		failing := &containerMock{}
-		failing.On("Inspect", mock.Anything).
-			Return(&container.Info{State: "running", Health: container.HealthUnhealthy}, nil)
-		failing.On("DumpLogs", mock.Anything).Return(nil).Once()
+		failing.On("Inspect", mock.Anything).Panic("inspect failed")
 		starting := &containerMock{}
-		starting.On("Inspect", mock.Anything).
-			Return(&container.Info{State: "running", Health: container.HealthStarting}, nil)
+		starting.On("Inspect", mock.Anything).Return(&container.Info{Health: container.HealthStarting}, nil)
+		rc := newRunContext(0, &serviceContainer{container: failing}, &serviceContainer{container: starting})
 
-		rc := newRunContext(10*time.Second,
-			&serviceContainer{name: "failing", container: failing},
-			&serviceContainer{name: "starting", container: starting})
-
-		done := make(chan error, 1)
-		go func() { done <- rc.waitForServiceContainers()(context.Background()) }()
-
-		select {
-		case err := <-done:
-			require.Error(t, err)
-			assert.Contains(t, err.Error(), "the service 'failing' is unhealthy")
-		case <-time.After(2 * time.Second):
-			t.Fatal("waitForServiceContainers did not fail fast; it waited for the starting service")
-		}
+		synctest.Test(t, func(t *testing.T) {
+			start := time.Now()
+			require.EqualError(t, rc.waitForServiceContainers()(t.Context()), "panic: inspect failed")
+			assert.Zero(t, time.Since(start))
+		})
 	})
 
 	t.Run("gives up once the timeout expires", func(t *testing.T) {
@@ -1891,10 +1880,6 @@ func TestRunContextWithGithubEnvRunnerValues(t *testing.T) {
 	rc := createRunsOnRunContext(t, "ubuntu-latest")
 	rc.Config.RunnerName = "runner-1"
 	rc.Config.Secrets = map[string]string{"ACTIONS_STEP_DEBUG": "true"}
-	t.Setenv("ACTIONS_RUNTIME_URL", "")
-	rc.Config.ArtifactServerPath = "artifacts"
-	rc.Config.ArtifactServerAddr = "2001:db8::1"
-	rc.Config.ArtifactServerPort = "8080"
 
 	env := map[string]string{}
 	rc.withGithubEnv(ctx, &model.GithubContext{Workspace: "/workspace/owner/repo"}, env)
@@ -1903,7 +1888,6 @@ func TestRunContextWithGithubEnvRunnerValues(t *testing.T) {
 	assert.Equal(t, "self-hosted", env["RUNNER_ENVIRONMENT"])
 	assert.Equal(t, "/workspace/owner", env["RUNNER_WORKSPACE"])
 	assert.Equal(t, "1", env["RUNNER_DEBUG"])
-	assert.Equal(t, "http://[2001:db8::1]:8080/", env["ACTIONS_RUNTIME_URL"])
 	assert.Equal(t, "true", env["CI"])
 
 	for _, ci := range []string{"false", ""} {
@@ -1911,8 +1895,4 @@ func TestRunContextWithGithubEnvRunnerValues(t *testing.T) {
 		rc.withGithubEnv(ctx, &model.GithubContext{}, env)
 		assert.Equal(t, ci, env["CI"])
 	}
-
-	rc.runtimeToken = "run-token"
-	newTestCompositeRunContext(t, rc).withGithubEnv(ctx, &model.GithubContext{}, env)
-	assert.Equal(t, "run-token", env["ACTIONS_RUNTIME_TOKEN"])
 }

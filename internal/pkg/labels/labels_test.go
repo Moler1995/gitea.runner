@@ -65,6 +65,7 @@ func TestRequireDocker(t *testing.T) {
 func TestPickPlatform(t *testing.T) {
 	ls := mustParse(t,
 		"ubuntu:docker://node:18",
+		"self-hosted:docker://node:18",
 		"self-hosted:host",
 		"k8s:kubernetes://node:24",
 	)
@@ -74,10 +75,11 @@ func TestPickPlatform(t *testing.T) {
 		runsOn []string
 		want   string
 	}{
-		{"docker strips leading slashes", []string{"ubuntu"}, "node:18"},
-		{"kubernetes keeps its scheme", []string{"k8s"}, "kubernetes://node:24"},
-		{"host maps to self-hosted marker", []string{"self-hosted"}, SelfHostedPlatform},
+		{"docker strips leading slashes", []string{"UBUNTU"}, "node:18"},
+		{"kubernetes keeps its scheme", []string{"K8S"}, "kubernetes://node:24"},
+		{"host maps to self-hosted marker", []string{"Self-Hosted"}, SelfHostedPlatform},
 		{"first match wins", []string{"self-hosted", "ubuntu"}, SelfHostedPlatform},
+		{"exact name goes first", []string{"UBUNTU", "self-hosted"}, SelfHostedPlatform},
 		{"unknown label picks nothing", []string{"windows"}, ""},
 		{"no runsOn picks nothing", nil, ""},
 	}

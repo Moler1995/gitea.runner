@@ -98,6 +98,9 @@ func TestNewLocalReusableWorkflowExecutorFindsSameRepositoryPaths(t *testing.T) 
 		require.NoError(t, rc.runReusableWorkflow(t.Context()))
 		require.Equal(t, "success", rc.Run.Job().Result)
 	}
+	outside := t.TempDir()
+	require.NoError(t, os.Symlink(workdir, filepath.Join(outside, "linked")))
+	require.Error(t, workflowCaller(t, &Config{Workdir: outside}, "./linked/.gitea/workflows/reusable.yml").runReusableWorkflow(t.Context()))
 }
 
 func TestCloneRemoteReusableWorkflowSendsInstanceTokenAndClientCertTrustingCA(t *testing.T) {
@@ -171,6 +174,7 @@ func TestInstanceAuthAndTransportOnlyApplyToTheInstance(t *testing.T) {
 			if tt.cert {
 				want.ClientCertFile, want.ClientKeyFile = conf.ClientCertFile, conf.ClientKeyFile
 			}
+			want.VerifyRead = tt.cert
 			require.Equal(t, want, conf.withInstanceAuth(git.NewGitCloneExecutorInput{URL: tt.cloneURL}, "token"))
 		})
 	}

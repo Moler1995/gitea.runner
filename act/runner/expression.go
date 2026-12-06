@@ -82,12 +82,27 @@ func newActionInputsExpressionEvaluator(inputs map[string]string) *ExpressionEva
 	return &expressionEvaluator{interpreter: exprparser.NewInterpeter(&exprparser.EvaluationEnvironment{Inputs: values}, exprparser.Config{Context: "step"})}
 }
 
+var hashFilesMarker = regexp.MustCompile(`^__OUTPUT__([[:xdigit:]]{64})?__OUTPUT__\r?\n?$`)
+
+type hashFilesOutput []byte
+
+func (out *hashFilesOutput) Write(data []byte) (int, error) {
+	if !bytes.HasSuffix(*out, []byte{'\n'}) {
+		for line := range bytes.Lines(data) {
+			*out = append(*out, line[:min(len(line), 128-len(*out))]...)
+			if line[len(line)-1] != '\n' || hashFilesMarker.Match(*out) {
+				break
+			}
+			*out = (*out)[:0]
+		}
+	}
+	return len(data), nil
+}
+
 func getHashFilesFunction(ctx context.Context, rc *RunContext) func(v []reflect.Value) (any, error) {
 	return func(v []reflect.Value) (any, error) {
 		if rc.JobContainer != nil {
 			name := "workflow/hashfiles/index.js"
-			hout := &bytes.Buffer{}
-			herr := &bytes.Buffer{}
 			patterns := []string{}
 			followSymlink := false
 
@@ -112,7 +127,8 @@ func getHashFilesFunction(ctx context.Context, rc *RunContext) func(v []reflect.
 			timeoutCtx, cancel := context.WithTimeout(ctx, 120*time.Second)
 			defer cancel()
 
-			stdout, stderr := rc.JobContainer.ReplaceLogWriter(hout, herr)
+			var hout, herr hashFilesOutput
+			stdout, stderr := rc.JobContainer.ReplaceLogWriter(&hout, &herr)
 			defer rc.JobContainer.ReplaceLogWriter(stdout, stderr)
 			err := rc.JobContainer.Copy(rc.JobContainer.GetActPath(), &container.FileEntry{
 				Name: name,
@@ -131,11 +147,9 @@ func getHashFilesFunction(ctx context.Context, rc *RunContext) func(v []reflect.
 			default:
 				return "", fmt.Errorf("hashFiles('%s') failed. Fail to hash files under directory '%s'", expressionStringEscape(strings.Join(patterns, ", ")), rc.githubWorkspace())
 			}
-			for line := range strings.Lines(hout.String() + "\n" + herr.String()) {
-				if hash, ok := strings.CutPrefix(strings.TrimRight(line, "\r\n"), "__OUTPUT__"); ok {
-					if hash, ok = strings.CutSuffix(hash, "__OUTPUT__"); ok {
-						return hash, nil
-					}
+			for _, line := range []hashFilesOutput{hout, herr} {
+				if match := hashFilesMarker.FindSubmatch(line); match != nil {
+					return string(match[1]), nil
 				}
 			}
 		}
@@ -271,26 +285,31 @@ func (rc *RunContext) resolveWorkflowCall(ctx context.Context) error {
 	if rc.caller == nil {
 		return nil
 	}
-	logger := common.Logger(ctx)
 	caller := rc.caller.runContext
 	callerJob := caller.Run.Job()
 
 	if callerJob.InheritSecrets() {
 		rc.workflowCallSecrets = getWorkflowSecrets(caller)
-		return nil
+	} else {
+		secrets := callerJob.Secrets()
+		if err := rc.caller.workflowCallConfig.ValidateSecrets(secrets); err != nil {
+			defer common.Logger(ctx).Warn(err)
+		}
+		var err error
+		if rc.workflowCallSecrets, err = expreval.New(caller.ExprEval.interpreter.Evaluate).EvaluateCallerSecrets(secrets); err != nil {
+			return fmt.Errorf("unable to interpolate %w", err)
+		}
+		for _, name := range []string{"GITHUB_TOKEN", "GITEA_TOKEN"} {
+			token, ok := rc.Config.Secrets[name]
+			if _, mapped := common.LookupFold(rc.workflowCallSecrets, name, true); ok && !mapped {
+				rc.workflowCallSecrets[name] = token
+			}
+		}
 	}
-	secrets := callerJob.Secrets()
-	if err := rc.caller.workflowCallConfig.ValidateSecrets(secrets); err != nil {
-		logger.Warn(err)
-	}
-	var err error
-	if rc.workflowCallSecrets, err = caller.ExprEval.shared(ctx).EvaluateCallerSecrets(secrets); err != nil {
-		return fmt.Errorf("unable to interpolate %w", err)
-	}
-	for _, name := range []string{"GITHUB_TOKEN", "GITEA_TOKEN"} {
-		token, ok := rc.Config.Secrets[name]
-		if _, mapped := common.LookupFold(rc.workflowCallSecrets, name, true); ok && !mapped {
-			rc.workflowCallSecrets[name] = token
+	for name, value := range rc.workflowCallSecrets {
+		if value != "" && value != rc.Config.Secrets[name] && name != "ACTIONS_STEP_DEBUG" && name != "ACTIONS_RUNNER_DEBUG" {
+			rc.Masks = append(rc.Masks, value)
+			caller.AddMask(ctx, value) // planning uses the caller's logger until the callee starts
 		}
 	}
 	return nil

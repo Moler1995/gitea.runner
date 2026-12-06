@@ -5,6 +5,8 @@ package artifacts
 
 import (
 	"cmp"
+	"crypto/hmac"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json/v2"
@@ -20,31 +22,26 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
-type serverV4 struct { // the subset of Gitea's v4 artifact service that the toolkit uses, unauthenticated like the v3 routes beside it
-	dir     string
-	mu      sync.Mutex
-	lastID  int64
-	created map[string]bool
+type serverV4 struct { // the subset of Gitea's v4 artifact service that the toolkit uses
+	root                     *os.Root
+	blobPath, key, backendID string
+	lastID                   *atomic.Int64
+	artifacts                sync.Map
+}
+
+type artifactState struct {
+	sync.RWMutex
+	created bool
 }
 
 const (
 	zipMimeType   = "application/zip"
 	maxTwirpBytes = 1 << 20
 )
-
-func registerV4(router *http.ServeMux, baseDir string) {
-	server := &serverV4{dir: filepath.Join(baseDir, "v4"), lastID: time.Now().UnixMilli(), created: map[string]bool{}} // IDs stay unique across invocations sharing baseDir
-	router.HandleFunc("POST "+artifactServicePath+"/CreateArtifact", twirp(server.createArtifact))
-	router.HandleFunc("POST "+artifactServicePath+"/FinalizeArtifact", twirp(server.finalizeArtifact))
-	router.HandleFunc("POST "+artifactServicePath+"/ListArtifacts", twirp(server.listArtifacts))
-	router.HandleFunc("POST "+artifactServicePath+"/GetSignedArtifactURL", twirp(server.getSignedArtifactURL))
-	router.HandleFunc("POST "+artifactServicePath+"/DeleteArtifact", twirp(server.deleteArtifact))
-	router.HandleFunc("PUT "+artifactServicePath+"/UploadArtifact", server.uploadArtifact)
-	router.HandleFunc("GET "+artifactServicePath+"/DownloadArtifact", server.downloadArtifact)
-}
 
 type twirpError struct {
 	status int
@@ -62,14 +59,36 @@ func badRequest(format string, args ...any) error {
 	return &twirpError{http.StatusBadRequest, "invalid_argument", fmt.Sprintf(format, args...)}
 }
 
-func twirp[Req, Resp any](handle func(*http.Request, Req) (Resp, error)) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		var req Req
+func twirp[Resp any](router *http.ServeMux, server *serverV4, method string, handle func(*http.Request, artifactRequest) (Resp, error)) {
+	router.HandleFunc("POST "+artifactServicePath+"/"+method, func(w http.ResponseWriter, r *http.Request) {
+		var req artifactRequest
 		var resp Resp
 		err := json.UnmarshalRead(io.LimitReader(r.Body, maxTwirpBytes), &req, json.MatchCaseInsensitiveNames(true)) // also matches the toolkit's proto field names
-		if err != nil {
+		switch {
+		case err != nil:
 			err = badRequest("malformed request: %v", err)
-		} else {
+		case server.backendID == "" || req.WorkflowRunBackendID != server.backendID:
+			err = &twirpError{http.StatusForbidden, "permission_denied", "token belongs to another workflow run"}
+		case method != "ListArtifacts":
+			entry, ok := server.artifacts.Load(req.Name)
+			if !ok && method != "CreateArtifact" {
+				if _, statErr := server.root.Lstat(filepath.Join(fileName(req.Name), "meta.json")); statErr != nil {
+					err = notFound(req.Name)
+					break
+				}
+			}
+			if !ok {
+				entry, _ = server.artifacts.LoadOrStore(req.Name, new(artifactState))
+			}
+			req.state, _ = entry.(*artifactState)
+			var lock sync.Locker = req.state
+			if method == "GetSignedArtifactURL" {
+				lock = req.state.RLocker()
+			}
+			lock.Lock()
+			defer lock.Unlock()
+		}
+		if err == nil {
 			resp, err = handle(r, req)
 		}
 		w.Header().Set("Content-Type", "application/json")
@@ -81,7 +100,7 @@ func twirp[Req, Resp any](handle func(*http.Request, Req) (Resp, error)) http.Ha
 			return
 		}
 		_ = json.MarshalWrite(w, resp)
-	}
+	})
 }
 
 func fileName(name string) string { // safe on any filesystem for any client-chosen name, case-insensitive ones included
@@ -89,20 +108,8 @@ func fileName(name string) string { // safe on any filesystem for any client-cho
 	return hex.EncodeToString(sum[:])
 }
 
-func (s *serverV4) runDir(runID string) string {
-	return filepath.Join(s.dir, fileName(runID))
-}
-
-func (s *serverV4) artifactDir(runID, name string) string {
-	return filepath.Join(s.runDir(runID), fileName(name))
-}
-
-func (s *serverV4) urlDir(r *http.Request) string {
-	return s.artifactDir(r.URL.Query().Get("run"), r.URL.Query().Get("name"))
-}
-
-func readMeta(dir string) (*monolithArtifact, error) {
-	data, err := os.ReadFile(filepath.Join(dir, "meta.json"))
+func (s *serverV4) readMeta(dir string) (*monolithArtifact, error) {
+	data, err := s.root.ReadFile(filepath.Join(dir, "meta.json"))
 	if err != nil {
 		return nil, err
 	}
@@ -110,69 +117,100 @@ func readMeta(dir string) (*monolithArtifact, error) {
 	return &meta, json.Unmarshal(data, &meta)
 }
 
-func writeMeta(dir string, meta *monolithArtifact) error {
-	data, err := json.Marshal(meta)
-	if err != nil {
-		return err
+func (s *serverV4) writeMeta(dir string, meta *monolithArtifact) error {
+	return s.replaceFile(filepath.Join(dir, "meta.json"), 0o644, func(out io.Writer) error { return json.MarshalWrite(out, meta) })
+}
+
+func (s *serverV4) signature(method string, id int64) string {
+	mac := hmac.New(sha256.New, []byte(s.key))
+	fmt.Fprintf(mac, "%s:%d", method, id)
+	return hex.EncodeToString(mac.Sum(nil))
+}
+
+func (s *serverV4) blobURL(r *http.Request, method string, meta *monolithArtifact) string {
+	return "http://" + r.Host + s.blobPath + "?" + url.Values{"name": {meta.Name}, "sig": {s.signature(method, meta.DatabaseID)}}.Encode()
+}
+
+func (s *serverV4) serveBlob(w http.ResponseWriter, r *http.Request) {
+	query := r.URL.Query()
+	dir := fileName(query.Get("name"))
+	entry, _ := s.artifacts.Load(query.Get("name"))
+	artifact, _ := entry.(*artifactState)
+	if artifact == nil {
+		http.Error(w, "invalid artifact signature", http.StatusUnauthorized)
+		return
 	}
-	return os.WriteFile(filepath.Join(dir, "meta.json"), data, 0o644)
+	lock := artifact.RLocker()
+	if r.Method == http.MethodPut && query.Get("comp") != "block" {
+		lock = artifact
+	}
+	lock.Lock()
+	defer lock.Unlock()
+	method := r.Method
+	if method == http.MethodHead {
+		method = http.MethodGet
+	}
+	meta, err := s.readMeta(dir)
+	switch {
+	case err != nil || !hmac.Equal([]byte(query.Get("sig")), []byte(s.signature(method, meta.DatabaseID))):
+		http.Error(w, "invalid artifact signature", http.StatusUnauthorized)
+	case r.Method == http.MethodPut && meta.Digest == "":
+		s.uploadArtifact(w, r, dir, query)
+	case method == http.MethodGet && meta.Digest != "":
+		s.downloadArtifact(w, r, dir, meta)
+	default:
+		http.NotFound(w, r)
+	}
 }
 
-func blobURL(r *http.Request, endpoint, runID, name string) string {
-	return "http://" + r.Host + artifactServicePath + "/" + endpoint + "?" + url.Values{"run": {runID}, "name": {name}}.Encode()
-}
-
-func (s *serverV4) createArtifact(r *http.Request, req createArtifactRequest) (createArtifactResponse, error) { // an exec invocation re-runs its workflows, so it replaces earlier invocations' artifacts but conflicts with its own
-	dir := s.artifactDir(req.WorkflowRunBackendID, req.Name)
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.created[dir] {
+func (s *serverV4) createArtifact(r *http.Request, req artifactRequest) (createArtifactResponse, error) {
+	dir := fileName(req.Name)
+	if req.state.created {
 		return createArtifactResponse{}, &twirpError{http.StatusConflict, "already_exists", "an artifact with this name already exists on the workflow run"}
 	}
-	if err := os.RemoveAll(dir); err != nil {
+	if err := s.root.RemoveAll(dir); err != nil {
 		return createArtifactResponse{}, err
 	}
-	if err := os.MkdirAll(filepath.Join(dir, "blocks"), 0o755); err != nil {
+	if err := s.root.MkdirAll(filepath.Join(dir, "blocks"), 0o755); err != nil {
 		return createArtifactResponse{}, err
 	}
-	s.lastID++
-	if err := writeMeta(dir, &monolithArtifact{
+	meta := &monolithArtifact{
 		WorkflowRunBackendID: req.WorkflowRunBackendID,
-		DatabaseID:           s.lastID,
+		DatabaseID:           s.lastID.Add(1),
 		Name:                 req.Name,
 		CreatedAt:            time.Now().UTC().Truncate(time.Second),
-	}); err != nil {
+	}
+	if err := s.writeMeta(dir, meta); err != nil {
 		return createArtifactResponse{}, err
 	}
-	s.created[dir] = true
-	return createArtifactResponse{Ok: true, SignedUploadURL: blobURL(r, "UploadArtifact", req.WorkflowRunBackendID, req.Name)}, nil
+	req.state.created = true
+	return createArtifactResponse{Ok: true, SignedUploadURL: s.blobURL(r, http.MethodPut, meta)}, nil
 }
 
 type blockList struct {
 	Blocks []string `xml:",any"` // Latest, Committed and Uncommitted all name a staged block
 }
 
-func (s *serverV4) uploadArtifact(w http.ResponseWriter, r *http.Request) {
-	dir := s.urlDir(r)
-	if meta, err := readMeta(dir); err != nil || meta.Digest != "" {
-		http.Error(w, "no artifact awaits an upload", http.StatusNotFound)
-		return
+func (s *serverV4) uploadArtifact(w http.ResponseWriter, r *http.Request, dir string, query url.Values) {
+	name, mode := filepath.Join(dir, "blob"), os.FileMode(0o600)
+	write := func(out io.Writer) error {
+		_, err := io.Copy(out, r.Body)
+		return err
 	}
-	contentType := r.Header.Get("x-ms-blob-content-type")
-	var err error
-	switch comp := r.URL.Query().Get("comp"); comp {
+	comp := query.Get("comp")
+	switch comp {
 	case "block":
-		err = writeFile(filepath.Join(dir, "blocks", fileName(r.URL.Query().Get("blockid"))), r.Body)
+		name, mode = filepath.Join(dir, "blocks", fileName(query.Get("blockid"))), 0o644
 	case "blocklist":
-		err = commitBlob(dir, contentType, func(out io.Writer) error { return joinBlocks(out, dir, r.Body) })
+		write = func(out io.Writer) error { return s.joinBlocks(out, dir, r.Body) }
 	case "": // Put Blob, which docker/build-push-action uses
-		err = commitBlob(dir, contentType, func(out io.Writer) error {
-			_, err := io.Copy(out, r.Body)
-			return err
-		})
 	default:
 		http.Error(w, "unsupported comp "+comp, http.StatusBadRequest)
 		return
+	}
+	err := s.replaceFile(name, mode, write)
+	if err == nil && comp != "block" {
+		err = s.root.WriteFile(filepath.Join(dir, "content-type"), []byte(r.Header.Get("x-ms-blob-content-type")), 0o644)
 	}
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
@@ -181,44 +219,36 @@ func (s *serverV4) uploadArtifact(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusCreated)
 }
 
-func writeFile(name string, body io.Reader) error {
-	file, err := os.Create(name)
-	if err != nil {
-		return err
-	}
-	_, err = io.Copy(file, body)
-	return errors.Join(err, file.Close())
-}
-
-func commitBlob(dir, contentType string, write func(io.Writer) error) error { // replaces the blob whole and keeps its content type, as Azure does
-	out, err := os.CreateTemp(dir, "blob")
+func (s *serverV4) replaceFile(name string, mode os.FileMode, write func(io.Writer) error) error {
+	temp := filepath.Join(filepath.Dir(name), rand.Text())
+	out, err := s.root.OpenFile(temp, os.O_CREATE|os.O_EXCL|os.O_WRONLY, mode)
 	if err != nil {
 		return err
 	}
 	if err = errors.Join(write(out), out.Close()); err == nil {
-		err = os.Rename(out.Name(), filepath.Join(dir, "blob"))
+		err = s.root.Rename(temp, name)
 	}
 	if err != nil {
-		return errors.Join(err, os.Remove(out.Name()))
+		return errors.Join(err, s.root.Remove(temp))
 	}
-	return os.WriteFile(filepath.Join(dir, "content-type"), []byte(contentType), 0o644)
+	return nil
 }
 
-func joinBlocks(out io.Writer, dir string, body io.Reader) error { // keeps the blocks for finalizeArtifact, so that a retried commit can join them again
+func (s *serverV4) joinBlocks(out io.Writer, dir string, body io.Reader) error { // keeps the blocks for finalizeArtifact, so that a retried commit can join them again
 	var list blockList
 	if err := xml.NewDecoder(io.LimitReader(body, maxTwirpBytes)).Decode(&list); err != nil {
 		return err
 	}
 	for _, id := range list.Blocks {
-		if err := appendBlock(out, filepath.Join(dir, "blocks", fileName(id))); err != nil {
+		if err := s.appendBlock(out, filepath.Join(dir, "blocks", fileName(id))); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func appendBlock(out io.Writer, name string) error {
-	in, err := os.Open(name)
+func (s *serverV4) appendBlock(out io.Writer, name string) error {
+	in, err := s.root.Open(name)
 	if err != nil {
 		return err
 	}
@@ -227,15 +257,15 @@ func appendBlock(out io.Writer, name string) error {
 	return err
 }
 
-func (s *serverV4) finalizeArtifact(_ *http.Request, req finalizeArtifactRequest) (finalizeArtifactResponse, error) {
-	dir := s.artifactDir(req.WorkflowRunBackendID, req.Name)
-	meta, err := readMeta(dir)
+func (s *serverV4) finalizeArtifact(_ *http.Request, req artifactRequest) (finalizeArtifactResponse, error) {
+	dir := fileName(req.Name)
+	meta, err := s.readMeta(dir)
 	if err != nil {
 		return finalizeArtifactResponse{}, notFound(req.Name)
 	} else if meta.Digest != "" {
 		return finalizeArtifactResponse{Ok: true, ArtifactID: meta.DatabaseID}, nil
 	}
-	blob, err := os.Open(filepath.Join(dir, "blob"))
+	blob, err := s.root.Open(filepath.Join(dir, "blob"))
 	if err != nil {
 		return finalizeArtifactResponse{}, badRequest("artifact %q has no upload", req.Name)
 	}
@@ -252,58 +282,48 @@ func (s *serverV4) finalizeArtifact(_ *http.Request, req finalizeArtifactRequest
 	if req.Hash != "" && req.Hash != digest {
 		return finalizeArtifactResponse{}, badRequest("hash %s does not match the uploaded %s", req.Hash, digest)
 	}
-	s.mu.Lock() // only after hashing, so finalizing one large artifact does not stall the others
-	defer s.mu.Unlock()
-	if current, err := readMeta(dir); err != nil || current.DatabaseID != meta.DatabaseID {
-		return finalizeArtifactResponse{}, notFound(req.Name)
-	}
 	meta.Size, meta.Digest = size, digest
-	if err := writeMeta(dir, meta); err != nil {
+	if err := s.writeMeta(dir, meta); err != nil {
 		return finalizeArtifactResponse{}, err
 	}
-	return finalizeArtifactResponse{Ok: true, ArtifactID: meta.DatabaseID}, os.RemoveAll(filepath.Join(dir, "blocks"))
+	return finalizeArtifactResponse{Ok: true, ArtifactID: meta.DatabaseID}, s.root.RemoveAll(filepath.Join(dir, "blocks"))
 }
 
-func (s *serverV4) listArtifacts(_ *http.Request, req listArtifactsRequest) (listArtifactsResponse, error) {
-	run := s.runDir(req.WorkflowRunBackendID)
-	entries, err := os.ReadDir(run)
+func (s *serverV4) listArtifacts(_ *http.Request, req artifactRequest) (listArtifactsResponse, error) {
+	entries, err := fs.ReadDir(s.root.FS(), ".")
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return listArtifactsResponse{}, err
 	}
 	var resp listArtifactsResponse
 	for _, entry := range entries {
-		meta, err := readMeta(filepath.Join(run, entry.Name()))
+		meta, err := s.readMeta(entry.Name())
 		if err != nil || meta.Digest == "" ||
 			req.NameFilter != "" && req.NameFilter != meta.Name || req.IDFilter != 0 && req.IDFilter != meta.DatabaseID {
 			continue
 		}
+		meta.WorkflowRunBackendID = req.WorkflowRunBackendID
 		resp.Artifacts = append(resp.Artifacts, *meta)
 	}
 	slices.SortFunc(resp.Artifacts, func(left, right monolithArtifact) int { return cmp.Compare(left.DatabaseID, right.DatabaseID) })
 	return resp, nil
 }
 
-func (s *serverV4) getSignedArtifactURL(r *http.Request, req getSignedArtifactURLRequest) (getSignedArtifactURLResponse, error) {
-	if meta, err := readMeta(s.artifactDir(req.WorkflowRunBackendID, req.Name)); err != nil || meta.Digest == "" {
+func (s *serverV4) getSignedArtifactURL(r *http.Request, req artifactRequest) (getSignedArtifactURLResponse, error) {
+	meta, err := s.readMeta(fileName(req.Name))
+	if err != nil || meta.Digest == "" {
 		return getSignedArtifactURLResponse{}, notFound(req.Name)
 	}
-	return getSignedArtifactURLResponse{SignedURL: blobURL(r, "DownloadArtifact", req.WorkflowRunBackendID, req.Name)}, nil
+	return getSignedArtifactURLResponse{SignedURL: s.blobURL(r, http.MethodGet, meta)}, nil
 }
 
-func (s *serverV4) downloadArtifact(w http.ResponseWriter, r *http.Request) {
-	dir := s.urlDir(r)
-	meta, err := readMeta(dir)
-	if err != nil || meta.Digest == "" {
-		http.Error(w, "artifact not found", http.StatusNotFound)
-		return
-	}
-	blob, err := os.Open(filepath.Join(dir, "blob"))
+func (s *serverV4) downloadArtifact(w http.ResponseWriter, r *http.Request, dir string, meta *monolithArtifact) {
+	blob, err := s.root.Open(filepath.Join(dir, "blob"))
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
 	defer blob.Close()
-	data, _ := os.ReadFile(filepath.Join(dir, "content-type"))
+	data, _ := s.root.ReadFile(filepath.Join(dir, "content-type"))
 	contentType, filename := string(data), meta.Name
 	if !strings.Contains(contentType, "/") {
 		contentType = zipMimeType
@@ -316,14 +336,15 @@ func (s *serverV4) downloadArtifact(w http.ResponseWriter, r *http.Request) {
 	http.ServeContent(w, r, "", meta.CreatedAt, blob)
 }
 
-func (s *serverV4) deleteArtifact(_ *http.Request, req deleteArtifactRequest) (deleteArtifactResponse, error) {
-	dir := s.artifactDir(req.WorkflowRunBackendID, req.Name)
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	meta, err := readMeta(dir)
+func (s *serverV4) deleteArtifact(_ *http.Request, req artifactRequest) (deleteArtifactResponse, error) {
+	dir := fileName(req.Name)
+	meta, err := s.readMeta(dir)
 	if err != nil {
 		return deleteArtifactResponse{}, notFound(req.Name)
 	}
-	delete(s.created, dir)
-	return deleteArtifactResponse{Ok: true, ArtifactID: meta.DatabaseID}, os.RemoveAll(dir)
+	if err := s.root.RemoveAll(dir); err != nil {
+		return deleteArtifactResponse{}, err
+	}
+	req.state.created = false
+	return deleteArtifactResponse{Ok: true, ArtifactID: meta.DatabaseID}, nil
 }

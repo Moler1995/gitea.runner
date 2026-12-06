@@ -5,6 +5,7 @@
 package runner
 
 import (
+	"cmp"
 	"context"
 	"io"
 	"io/fs"
@@ -15,6 +16,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"testing/synctest"
 
 	"gitea.com/gitea/runner/act/common"
 	"gitea.com/gitea/runner/act/common/logging"
@@ -63,30 +65,13 @@ runs:
 		{
 			name: "readWithArgs",
 			step: model.Step{With: map[string]string{"args": "cmd"}},
-			expected: &model.Action{
-				Name: "(Synthetic)",
-				Inputs: map[string]model.Input{
-					"args": {},
-					"cwd": {
-						Description: "(Actual working directory)",
-						Default:     filepath.Join("actionDir", "actionPath"),
-					},
-					"command": {
-						Description: "(Actual program)",
-						Default:     "cmd",
-					},
-				},
-				Runs: model.ActionRuns{
-					Using: "node12",
-					Main:  "trampoline.js",
-				},
-			},
 		},
 		{
 			name:        "invalid manifest",
 			filename:    "action.yaml",
 			fileContent: "runs: {using: node99}\n",
 		},
+		{name: "oversized manifest", filename: "action.yml", fileContent: yaml + strings.Repeat("#", maxActionManifestSize+1-len(yaml))},
 	}
 
 	for _, filename := range []string{"action.yml", "action.yaml"} {
@@ -110,15 +95,13 @@ runs:
 				return strings.NewReader(tt.fileContent), closerFunc(func() { closed = true }), nil
 			}
 
-			writeFile := func(filename string, _data []byte, perm fs.FileMode) error {
-				assert.Equal(t, filepath.Join("actionDir", "actionPath", "trampoline.js"), filename)
-				assert.Equal(t, fs.FileMode(0o644), perm)
-				return nil
-			}
-
-			action, err := readActionImpl(t.Context(), &tt.step, "actionDir", "actionPath", readFile, writeFile)
+			action, err := readActionImpl(t.Context(), &tt.step, "actionDir", "actionPath", readFile)
 
 			assert.Equal(t, tt.filename != "", closed)
+			if tt.filename == "" {
+				require.ErrorContains(t, err, "can't find 'action.yml', 'action.yaml' or 'Dockerfile'")
+				return
+			}
 			if tt.expected == nil {
 				require.ErrorContains(t, err, "Failed to load "+filepath.Join("actionDir", "actionPath", tt.filename))
 				return
@@ -301,16 +284,23 @@ func TestExecAsDockerImageChecks(t *testing.T) {
 	t.Cleanup(func() {
 		ContainerImageExistsLocally, ContainerNewDockerBuildExecutor = originalExists, originalBuild
 	})
+	actionDir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(actionDir, "Containerfile"), nil, 0o600))
+	outside := t.TempDir()
+	require.NoError(t, os.Symlink(filepath.Join(actionDir, "Containerfile"), filepath.Join(outside, "Containerfile")))
+	require.NoError(t, os.Symlink(outside, filepath.Join(actionDir, "linked")))
 	for _, testcase := range []struct {
-		name, platform, options, wantPlatform string
-		exists, rebuild, wantBuild            bool
+		name, platform, options, wantPlatform, invalidImage string
+		exists, rebuild, wantBuild                          bool
 	}{
 		{name: "matching platform", platform: "linux/arm64", wantPlatform: "linux/arm64", exists: true},
 		{name: "runner options override architecture", platform: "linux/arm64", options: "--platform linux/amd64", wantPlatform: "linux/amd64", wantBuild: true},
 		{name: "forced rebuild", exists: true, rebuild: true, wantBuild: true},
+		{name: "outside repository", invalidImage: "../../Containerfile"},
+		{name: "linked context", invalidImage: "../linked/Containerfile"},
+		{name: "linked image", invalidImage: "../linked"},
 	} {
 		t.Run(testcase.name, func(t *testing.T) {
-			actionDir := t.TempDir()
 			ContainerImageExistsLocally = func(_ctx context.Context, _image, platform string) (bool, error) {
 				assert.Equal(t, testcase.wantPlatform, platform)
 				return testcase.exists, nil
@@ -318,6 +308,7 @@ func TestExecAsDockerImageChecks(t *testing.T) {
 			var built bool
 			ContainerNewDockerBuildExecutor = func(input container.NewDockerBuildExecutorInput) common.Executor {
 				assert.Equal(t, testcase.wantPlatform, input.Platform)
+				assert.Equal(t, filepath.Join(actionDir, "Containerfile"), filepath.Join(input.ContextDir, input.Dockerfile))
 				return func(context.Context) error {
 					built = true
 					_, err := lock.TryLock(actionDir)
@@ -337,12 +328,19 @@ func TestExecAsDockerImageChecks(t *testing.T) {
 					Run:          &model.Run{JobID: "job", Workflow: &model.Workflow{Jobs: map[string]*model.Job{"job": {}}}},
 					JobContainer: &jobContainerMock{},
 				},
-				action:       &model.Action{Runs: model.ActionRuns{Using: "docker", Image: "Dockerfile"}},
+				action:       &model.Action{Runs: model.ActionRuns{Using: "docker", Image: cmp.Or(testcase.invalidImage, "../Containerfile")}},
 				actionDir:    actionDir,
-				remoteAction: mustNewRemoteAction(t, "remote/action@v1"),
+				remoteAction: mustNewRemoteAction(t, "remote/action/sub@v1"),
 				env:          map[string]string{},
 			}
-			require.NoError(t, runActionImpl(step)(common.WithDryrun(t.Context(), true)))
+			synctest.Test(t, func(t *testing.T) {
+				err := runActionImpl(step)(common.WithDryrun(t.Context(), true))
+				if testcase.invalidImage != "" {
+					require.ErrorContains(t, err, "path escapes")
+				} else {
+					require.NoError(t, err)
+				}
+			})
 			assert.Equal(t, testcase.wantBuild, built)
 		})
 	}
@@ -529,9 +527,27 @@ func TestActionHasPreAndPostStep(t *testing.T) {
 	assert.True(t, hasPreStep(newStep(model.ActionRuns{Using: "composite", Steps: []model.Step{{Run: "true"}, {Uses: "actions/cache@v4"}}}))(ctx))
 
 	assert.False(t, hasPreStep(newStep(model.ActionRuns{Using: "docker", Image: "Dockerfile"}))(ctx))
-	assert.False(t, hasPostStep(newStep(model.ActionRuns{Using: "docker", Image: "Dockerfile"}))(ctx))
+	assert.False(t, hasPostStep(newStep(model.ActionRuns{Using: "docker", Image: "Dockerfile"})))
 
 	withStages := model.ActionRuns{Using: "docker", Image: "Dockerfile", PreEntrypoint: "pre.sh", PostEntrypoint: "post.sh"}
 	assert.True(t, hasPreStep(newStep(withStages))(ctx))
-	assert.True(t, hasPostStep(newStep(withStages))(ctx))
+	assert.True(t, hasPostStep(newStep(withStages)))
+
+	rc := &RunContext{StepResults: map[string]*model.StepResult{"ran": {Conclusion: model.StepStatusSuccess}, "skipped": {Conclusion: model.StepStatusSkipped}}}
+	composite := model.ActionRuns{Using: "composite"}
+	withPost := model.ActionRuns{Using: "node24", Post: "post.js"}
+	action := func(id string, runs model.ActionRuns, actions ...actionStep) *stepActionRemote {
+		return &stepActionRemote{Step: &model.Step{ID: id}, RunContext: rc, action: &model.Action{Runs: runs}, compositeSteps: &compositeSteps{actions: actions}}
+	}
+
+	assert.False(t, hasPostStep(newStep(composite)))
+	assert.False(t, shouldRunPostStep(action("ran", composite, action("ran", model.ActionRuns{Using: "node24"}), action("skipped", withPost), action("unreached", withPost)))(ctx))
+	assert.True(t, shouldRunPostStep(action("ran", composite, action("ran", composite, action("ran", withPost))))(ctx))
+
+	child := action("unreached", withPost)
+	child.preStepStarted = true
+	assert.True(t, shouldRunPostStep(child)(ctx))
+	skipped := action("skipped", composite, child)
+	skipped.preStepStarted = true
+	assert.False(t, shouldRunPostStep(skipped)(ctx))
 }

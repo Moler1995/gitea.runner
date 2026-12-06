@@ -190,6 +190,18 @@ func TestHandler(t *testing.T) {
 		_, err := rand.Read(content)
 		require.NoError(t, err)
 		uploadCacheNormally(t, base, key, version, content)
+		reserveCache(t, testClient, base, "pending", version, 1)
+		for body, want := range map[string]int{
+			"invalid json": http.StatusBadRequest,
+			`{"key":"too-large"}` + strings.Repeat(" ", miB):       http.StatusBadRequest,
+			fmt.Sprintf(`{"key":%q,"version":%q}`, key, version):   http.StatusConflict,
+			fmt.Sprintf(`{"key":"pending","version":%q}`, version): http.StatusConflict,
+		} {
+			resp, err := testClient.Post(base+"/caches", "application/json", strings.NewReader(body))
+			require.NoError(t, err)
+			resp.Body.Close()
+			assert.Equal(t, want, resp.StatusCode)
+		}
 	})
 
 	t.Run("clean", func(t *testing.T) {
@@ -197,21 +209,6 @@ func TestHandler(t *testing.T) {
 		require.NoError(t, err)
 		defer resp.Body.Close()
 		assert.Equal(t, 200, resp.StatusCode)
-	})
-
-	t.Run("reserve with bad request", func(t *testing.T) {
-		resp, err := testClient.Post(base+"/caches", "application/json", strings.NewReader(`invalid json`))
-		require.NoError(t, err)
-		defer resp.Body.Close()
-		assert.Equal(t, 400, resp.StatusCode)
-	})
-
-	t.Run("duplicate reserve", func(t *testing.T) {
-		var reserved [2]uint64
-		for i := range reserved {
-			reserved[i] = reserveCache(t, testClient, base, strings.ToLower(t.Name()), version, 100)
-		}
-		assert.NotEqual(t, reserved[0], reserved[1])
 	})
 
 	for _, tc := range []struct {
@@ -862,9 +859,12 @@ func TestHandler_gcCacheInterval(t *testing.T) {
 	cache := &Cache{Key: "temp", UsedAt: time.Now().Add(-time.Hour).Unix()}
 	handler := newTestHandler(t, Policy{SweepInterval: 30 * time.Minute}, cache)
 
+	logger, logs := logtest.NewLogger()
+	handler.logger = logger
 	handler.gcAt = time.Now().Add(-45 * time.Minute)
 	handler.gcCache()
 	assert.Empty(t, keptKeys(t, handler, []*Cache{cache}))
+	assert.Equal(t, fmt.Sprintf("deleted cache %d", cache.ID), logs.LastRecord().Message)
 }
 
 func TestHandler_touchCacheSkipsFreshCompletedEntries(t *testing.T) {
@@ -1088,7 +1088,8 @@ func TestHandler_CrossRepoAndCacheModeIsolation(t *testing.T) {
 		return (&http.Client{Transport: &bearerTransport{token: "token-a-write-only"}}).Get(fmt.Sprintf("%s/cache?keys=%s&version=%s", base, key, version))
 	})
 
-	for _, client := range []*http.Client{clientB, {Transport: &bearerTransport{token: "token-a-pull"}}, clientRead} {
+	id = reserveCache(t, clientA, base, "pending", version, 6)
+	for _, client := range []*http.Client{clientB, {Transport: &bearerTransport{token: "token-a-write-only"}}, {Transport: &bearerTransport{token: "token-a-pull"}}, clientRead} {
 		req, err = http.NewRequest(http.MethodPatch, fmt.Sprintf("%s/caches/%d", base, id), bytes.NewReader([]byte("poison")))
 		require.NoError(t, err)
 		req.Header.Set("Content-Range", "bytes 0-5/*")
@@ -1273,6 +1274,7 @@ func TestHandler_InternalAPI_AuthAndUsage(t *testing.T) {
 	})
 
 	t.Run("register then revoke round-trip", func(t *testing.T) {
+		expires := time.Now().Add(time.Hour).Unix()
 		probe := func(token string) int {
 			req, _ := http.NewRequest(http.MethodGet, base+apiPath+"/cache?keys=k&version=v", nil)
 			req.Header.Set("Authorization", "Bearer "+token)
@@ -1282,13 +1284,14 @@ func TestHandler_InternalAPI_AuthAndUsage(t *testing.T) {
 			return resp.StatusCode
 		}
 
+		handler.RegisterJob("via-internal-api", JobCredential{ExpiresAt: 1})
 		assert.Equal(t, http.StatusUnauthorized, probe("via-internal-api"))
-		assert.Equal(t, http.StatusOK, post("/_internal/register", secret, `{"token":"via-internal-api","repo":"owner/repo","ref":"refs/pull/1/head","base_ref":"refs/heads/release","default_ref":"refs/heads/main","public_url":"http://runner.example","results":"https://gitea.example","insecure_tls":true}`))
+		assert.Equal(t, http.StatusOK, post("/_internal/register", secret, fmt.Sprintf(`{"token":"via-internal-api","expires_at":%d,"repo":"owner/repo","ref":"refs/pull/1/head","base_ref":"refs/heads/release","default_ref":"refs/heads/main","public_url":"http://runner.example","results":"https://gitea.example","insecure_tls":true}`, expires)))
 		cred, ok := handler.lookupCredential("via-internal-api")
 		require.True(t, ok)
-		assert.Equal(t, JobCredential{Repo: testRepo, Ref: "refs/pull/1/head", BaseRef: "refs/heads/release", DefaultRef: "refs/heads/main", PublicURL: "http://runner.example"}, cred)
+		assert.Equal(t, JobCredential{Repo: testRepo, ExpiresAt: expires, Ref: "refs/pull/1/head", BaseRef: "refs/heads/release", DefaultRef: "refs/heads/main", PublicURL: "http://runner.example"}, cred)
 		assert.NotEqual(t, http.StatusUnauthorized, probe("via-internal-api"))
-		assert.Equal(t, http.StatusOK, post("/_internal/revoke", secret, `{"token":"via-internal-api"}`))
+		assert.Equal(t, http.StatusOK, post("/_internal/revoke", secret, fmt.Sprintf(`{"token":"via-internal-api","expires_at":%d}`, expires)))
 		assert.Equal(t, http.StatusUnauthorized, probe("via-internal-api"))
 	})
 }

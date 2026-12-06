@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"testing"
 	"time"
@@ -53,4 +54,26 @@ func TestUseWorkspaceGivesConcurrentJobsOnePathAndHandsTheHostViewOn(t *testing.
 		return string(shown) == "second"
 	}, 5*time.Second, 50*time.Millisecond)
 	require.NoError(t, second.Remove()(t.Context()))
+}
+
+func TestHostStepsGetNoAmbientCapability(t *testing.T) {
+	const roleEnv = "GITEA_RUNNER_TEST_AMBIENT"
+	role := os.Getenv(roleEnv)
+	if role == "" {
+		cmd := exec.Command("/proc/self/exe", "-test.run=^"+t.Name()+"$")
+		cmd.Env = append(os.Environ(), roleEnv+"=host")
+		cmd.SysProcAttr = &unix.SysProcAttr{AmbientCaps: []uintptr{unix.CAP_SYS_ADMIN}}
+		out, err := cmd.CombinedOutput()
+		if errors.Is(err, unix.EPERM) {
+			t.Skip("needs CAP_SYS_ADMIN")
+		}
+		require.NoError(t, err, string(out))
+		return
+	}
+	ambient, err := unix.PrctlRetInt(unix.PR_CAP_AMBIENT, unix.PR_CAP_AMBIENT_IS_SET, unix.CAP_SYS_ADMIN, 0, 0)
+	require.NoError(t, err)
+	require.Equal(t, role == "host", ambient == 1, "ambient CAP_SYS_ADMIN in %s", role)
+	if role == "host" {
+		require.NoError(t, (&HostEnvironment{StdOut: t.Output()}).Exec(os.Args, map[string]string{roleEnv: "step"}, "", "")(t.Context()))
+	}
 }

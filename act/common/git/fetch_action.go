@@ -5,7 +5,6 @@ package git
 
 import (
 	"archive/tar"
-	"bytes"
 	"compress/gzip"
 	"context"
 	"encoding/json"
@@ -86,6 +85,9 @@ func FetchAction(ctx context.Context, input NewGitCloneExecutorInput) (string, s
 }
 
 func fetchAction(ctx context.Context, input NewGitCloneExecutorInput) (string, string, error) {
+	if err := input.stripUserinfo(); err != nil {
+		return "", "", err
+	}
 	unlock, err := AcquireCloneLock(ctx, input.Dir)
 	if err != nil {
 		return "", "", err
@@ -94,19 +96,23 @@ func fetchAction(ctx context.Context, input NewGitCloneExecutorInput) (string, s
 	if err := os.MkdirAll(input.Dir, 0o755); err != nil {
 		return "", "", err
 	}
+	gitDir := filepath.Join(input.Dir, "git")
+	if exists(filepath.Join(gitDir, ".git", "config")) {
+		_, _ = findGitRemoteURL(ctx, gitDir, true)
+	}
 
 	tree := func(sha string) string { return filepath.Join(input.Dir, sha) }
 	record := filepath.Join(input.Dir, "ref")
 	data, _ := os.ReadFile(record)
 	sha, etag, _ := strings.Cut(string(data), "\n")
 	switch {
-	case !isFullObjectID(sha) || verifyPin(ctx, filepath.Join(input.Dir, "git"), input.Ref, sha) != nil:
+	case !isFullObjectID(sha) || verifyPin(ctx, gitDir, input.Ref, sha) != nil:
 		sha, etag = "", ""
 	case input.OfflineMode && exists(tree(sha)) && !exists(tree(sha)+treeSizes):
 		return tree(sha), sha, nil // from an older runner, with no sizes to check, so offline mode uses it as before
 	case !treeIntact(input.Dir, sha):
 		sha, etag = "", ""
-	case input.OfflineMode || isFullObjectID(input.Ref):
+	case input.OfflineMode || isFullObjectID(input.Ref) && !input.VerifyRead:
 		return tree(sha), sha, nil
 	}
 
@@ -128,7 +134,7 @@ func fetchAction(ctx context.Context, input NewGitCloneExecutorInput) (string, s
 }
 
 func downloadArchive(ctx context.Context, input NewGitCloneExecutorInput, sha, etag string) (string, string, error) {
-	rewritten, err := gitOutput(ctx, "", "ls-remote", "--get-url", input.URL)
+	rewritten, err := gitOutput(ctx, "", "ls-remote", "--get-url", "--", input.URL)
 	if err != nil {
 		return "", "", err
 	}
@@ -136,6 +142,10 @@ func downloadArchive(ctx context.Context, input NewGitCloneExecutorInput, sha, e
 	if err != nil || source.Scheme != "http" && source.Scheme != "https" || hexRefRegex.MatchString(input.Ref) && !isFullObjectID(input.Ref) { // only git tells a short commit from a branch
 		return "", "", errors.New("no archive")
 	}
+	if original, err := url.Parse(input.URL); source.User != nil || err != nil || original.Host != source.Host {
+		input.userinfo = source.User // the URL's credentials are not for a host that insteadOf rewrites to
+	}
+	source.User = nil
 	archive := source.JoinPath("archive", input.Ref+".tar.gz")
 	if source.Host == "github.com" {
 		source.Host = "codeload.github.com"
@@ -175,8 +185,10 @@ func downloadArchiveOnce(ctx context.Context, client *http.Client, archive strin
 	if input.Token != "" {
 		request.SetBasicAuth("token", input.Token)
 	}
+	request.URL.User = input.userinfo
 	response, err := client.Do(request)
 	if err != nil {
+		err = errors.Unwrap(err)
 		var opErr *net.OpError
 		if errors.As(err, &opErr) && opErr.Op == "dial" {
 			return "", "", 0, err
@@ -215,11 +227,16 @@ func exportClone(ctx context.Context, input NewGitCloneExecutorInput, archiveErr
 	if err != nil || treeIntact(input.Dir, sha) {
 		return sha, err
 	}
-	archive, err := runGit(ctx, clone.Dir, nil, "archive", "--format=tar", sha)
-	if err != nil {
-		return "", err
-	}
-	return extractTree(ctx, bytes.NewReader(archive), input.Dir, sha, false)
+	ctx, cancel := context.WithCancel(ctx)
+	reader, writer := io.Pipe()
+	var producer sync.WaitGroup
+	producer.Go(func() {
+		writer.CloseWithError(writeGitOutput(ctx, clone.Dir, nil, nil, writer, "archive", "--format=tar", sha))
+	})
+	defer producer.Wait()
+	defer cancel()
+	defer reader.Close()
+	return extractTree(ctx, reader, input.Dir, sha, false)
 }
 
 func extractTree(ctx context.Context, archive io.Reader, dir, ref string, strip bool) (string, error) { // into dir/<commit of the pax header>, strip dropping the directory wrapping the files

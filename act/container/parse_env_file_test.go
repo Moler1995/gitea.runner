@@ -4,7 +4,7 @@
 package container
 
 import (
-	"bufio"
+	"archive/tar"
 	"bytes"
 	"os"
 	"path/filepath"
@@ -72,22 +72,14 @@ func TestParseEnvFile(t *testing.T) {
 		require.NoError(t, parseEnvFile(hostEnv, envPath, &env, true)(t.Context()))
 		assert.Equal(t, map[string]string{"FOO": "bar", "MULTI": "line1\r\nline2"}, env)
 	})
-}
 
-func TestParseEnvFileLineExceedsBufferReportsScannerError(t *testing.T) {
-	t.Parallel()
-	hostEnv := &HostEnvironment{Path: t.TempDir()}
-	envPath := filepath.Join(hostEnv.Path, "envfile")
-	const header, footer = "FOO<<EOF\n", "\nEOF\n"
-	content := bytes.Repeat([]byte("x"), len(header)+17*1024*1024+len(footer))
-	copy(content, header)
-	copy(content[len(content)-len(footer):], footer)
-	require.NoError(t, os.WriteFile(envPath, content, 0o600))
-
-	env := map[string]string{}
-	err := parseEnvFile(hostEnv, envPath, &env, false)(t.Context())
-	require.ErrorIs(t, err, bufio.ErrTooLong)
-	assert.Contains(t, err.Error(), "reading env file")
+	headerError := func(size int64) error {
+		var archive bytes.Buffer
+		require.NoError(t, tar.NewWriter(&archive).WriteHeader(&tar.Header{Name: "env", Size: size}))
+		return CommandFileHeader(tar.NewReader(&archive), "env")
+	}
+	require.NoError(t, headerError(256<<20))
+	require.ErrorContains(t, headerError(256<<20+1), "is larger than")
 }
 
 func TestParseEnvFileInvalidHeredoc(t *testing.T) {

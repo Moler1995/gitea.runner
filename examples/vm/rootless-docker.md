@@ -25,7 +25,7 @@ As the `rootless` user:
 - Add the following line to the `/home/rootless/.bashrc`:
 
 ```bash
-for f in ./.bashrc.d/*.bash; do echo "Processing $f file..."; . "$f"; done
+for f in "$HOME"/.bashrc.d/*.bash; do echo "Processing $f file..."; . "$f"; done
 ```
 
 - Create the .bashrc.d directory `mkdir ~/.bashrc.d`

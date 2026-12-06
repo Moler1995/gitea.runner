@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -111,7 +112,7 @@ func TestErrorWrapsCommitAndCause(t *testing.T) {
 func TestFindGitMetadataOfSHA256RepositoryUsesOrigin(t *testing.T) {
 	t.Parallel()
 	basedir := t.TempDir()
-	const remoteURL = "https://github.com/owner/repo.git"
+	const remoteURL = "https://reader@github.com/owner/repo.git"
 	require.NoError(t, gitCmd("init", "--template=", "--object-format=sha256", "--initial-branch=main", basedir))
 	require.NoError(t, gitCmd("-C", basedir, "commit", "--allow-empty", "-m", "init"))
 	require.NoError(t, gitCmd("-C", basedir, "remote", "add", "origin", remoteURL))
@@ -126,7 +127,7 @@ func TestFindGitMetadataOfSHA256RepositoryUsesOrigin(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "refs/heads/main", ref)
 
-	url, err := findGitRemoteURL(t.Context(), basedir)
+	url, err := findGitRemoteURL(t.Context(), basedir, true)
 	require.NoError(t, err)
 	require.Equal(t, remoteURL, url)
 
@@ -314,7 +315,7 @@ func TestGitCloneExecutorReclonesWhenOriginURLChangesOrLockIsStale(t *testing.T)
 		Dir: cacheDir,
 	})(t.Context()))
 
-	originURL, err := findGitRemoteURL(t.Context(), cacheDir)
+	originURL, err := findGitRemoteURL(t.Context(), cacheDir, false)
 	require.NoError(t, err)
 	assert.Equal(t, newRemoteDir, originURL)
 
@@ -401,6 +402,9 @@ func TestGitCloneExecutorOfflineMode(t *testing.T) {
 		})(t.Context())
 		require.Error(t, err)
 	})
+
+	require.NoError(t, gitCmd("-C", cacheDir, "update-ref", "refs/heads/-preview", "HEAD"))
+	require.NoError(t, NewGitCloneExecutor(NewGitCloneExecutorInput{URL: remoteDir, Ref: "-preview", Dir: cacheDir, OfflineMode: true})(t.Context()))
 }
 
 func TestGitCloneExecutorShallow(t *testing.T) {
@@ -599,15 +603,16 @@ func TestAcquireCloneLock(t *testing.T) {
 		})
 	})
 
-	t.Run("read-only parent falls back to an in-process lock", func(t *testing.T) {
-		parent := t.TempDir()
-		dir := filepath.Join(parent, "cache")
-		require.NoError(t, os.Mkdir(dir, 0o755))
-		require.NoError(t, os.Chmod(parent, 0o555))
-		defer func() { require.NoError(t, os.Chmod(parent, 0o755)) }()
+	synctest.Test(t, func(t *testing.T) {
+		dir := filepath.Join(t.TempDir(), "cache")
+		require.NoError(t, os.Mkdir(dir+".lock", 0o755))
 		unlock, err := AcquireCloneLock(t.Context(), dir)
 		require.NoError(t, err)
-		unlock()
+		defer unlock()
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+		_, err = AcquireCloneLock(ctx, dir)
+		require.ErrorIs(t, err, context.DeadlineExceeded)
 	})
 
 	t.Run("same directory serializes", func(t *testing.T) {
@@ -671,10 +676,12 @@ func TestNewGitCloneExecutorFetchSendsTokenAndHonoursContext(t *testing.T) {
 	t.Parallel()
 	block := make(chan struct{})
 	reached := make(chan struct{})
+	var disconnected <-chan struct{}
 	var once sync.Once
 	var authorization string
 	server := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, request *http.Request) {
 		once.Do(func() {
+			disconnected = request.Context().Done()
 			authorization = request.Header.Get("Authorization")
 			close(reached)
 		})
@@ -710,5 +717,12 @@ func TestNewGitCloneExecutorFetchSendsTokenAndHonoursContext(t *testing.T) {
 		require.Error(t, err)
 	case <-time.After(10 * time.Second):
 		t.Fatal("fetch ignored context cancellation")
+	}
+	if runtime.GOOS == "windows" {
+		select {
+		case <-disconnected:
+		case <-time.After(5 * time.Second):
+			t.Fatal("git remote helper still holds the connection")
+		}
 	}
 }

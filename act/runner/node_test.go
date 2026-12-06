@@ -16,9 +16,11 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"gitea.com/gitea/runner/act/common"
+	"gitea.com/gitea/runner/act/common/logging/logtest"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
@@ -54,6 +56,28 @@ func TestResolveNodeVersion(t *testing.T) {
 	assert.Empty(t, ResolveNodeVersion("pinned"))
 	assert.Equal(t, "24.1.2", ResolveNodeVersion("24.1.2"))
 	assert.Equal(t, major+".99.0", ResolveNodeVersion("latest"))
+}
+
+func TestNodeDownloadPanic(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		client, checked := http.DefaultClient, nodeLatest.checked
+		defer func() { http.DefaultClient, nodeLatest.checked = client, checked }()
+		http.DefaultClient = &http.Client{Transport: summaryTransport(func(*http.Request) (*http.Response, error) {
+			panic("node mirror")
+		})}
+		nodeLatest.checked = time.Time{}
+		log := logtest.SetDefault(t)
+		dir := t.TempDir()
+		PrefetchNode(dir, "latest", false, false, false)
+		synctest.Wait()
+		require.NotNil(t, log.LastRecord())
+		assert.Contains(t, log.LastRecord().Message, "panic: node mirror")
+
+		_, err := downloadNode(t.Context(), dir, nodeBuilds[0])
+		require.EqualError(t, err, "panic: node mirror")
+		_, err = downloadNode(t.Context(), dir, nodeBuilds[0])
+		require.EqualError(t, err, "its download failed recently")
+	})
 }
 
 func TestDownloadNodeVerifiesChecksumPrunesAndArchivesOnlyTheBinary(t *testing.T) {

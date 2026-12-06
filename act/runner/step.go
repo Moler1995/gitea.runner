@@ -74,14 +74,15 @@ func (s stepStage) String() string {
 	return "Unknown"
 }
 
-func processRunnerEnvFileCommand(ctx context.Context, fileName string, rc *RunContext, setter func(context.Context, map[string]string, string)) error {
+func processRunnerEnvFileCommand(ctx context.Context, fileName string, rc *RunContext, setter func(context.Context, map[string]string, string)) (err error) {
+	defer func() { err = cmp.Or(err, rc.takeUnsecureCommandError()) }()
 	if rc.JobContainer.IsEnvironmentCaseInsensitive() {
 		return container.ParseEnvFile(rc.JobContainer, container.JoinPath(rc.JobContainer.GetActPath(), fileName), func(name, value string) {
 			setter(ctx, map[string]string{"name": name}, value)
 		}, true)(ctx)
 	}
 	env := map[string]string{}
-	err := rc.JobContainer.UpdateFromEnv(container.JoinPath(rc.JobContainer.GetActPath(), fileName), &env)(ctx)
+	err = rc.JobContainer.UpdateFromEnv(container.JoinPath(rc.JobContainer.GetActPath(), fileName), &env)(ctx)
 	for key, value := range env {
 		setter(ctx, map[string]string{"name": key}, value)
 	}
@@ -269,7 +270,7 @@ func evaluateStepTimeout(ctx context.Context, step step, stage stepStage, name s
 			if stage != stepStageMain {
 				name = stage.String() + " " + name
 			}
-			return context.WithTimeoutCause(ctx, time.Duration(minutes)*time.Minute, stepTimeout(fmt.Sprintf("The action '%s' has timed out after %d minutes.", name, minutes)))
+			return context.WithTimeoutCause(ctx, time.Duration(min(minutes, maxTimeoutMinutes))*time.Minute, stepTimeout(fmt.Sprintf("The action '%s' has timed out after %d minutes.", name, minutes)))
 		}
 	}
 	return ctx, func() {}

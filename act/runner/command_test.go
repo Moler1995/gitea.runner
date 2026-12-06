@@ -96,6 +96,18 @@ func TestSetOutput(t *testing.T) {
 	handler("::set-output NAME=modern%3A::v%0D%0A%25%3B%5D%250A\n")
 	handler("##[set-output name=legacy%3B%5D]v%0D%0A%25%3B%5D%250A\n")
 	assert.Equal(t, map[string]string{"modern:": "v\r\n%%3B%5D%0A", "legacy;]": "v\r\n%;]%0A"}, rc.StepResults["my-step"].Outputs)
+
+	rc.storedCommandBytes = maxStoredCommandBytes - 4
+	handler("::set-output name=key::v\n")
+	handler("::set-output name=key::x\n")
+	require.NoError(t, rc.takeUnsecureCommandError())
+	assert.Equal(t, "x", rc.StepResults["my-step"].Outputs["key"])
+	child := &RunContext{Parent: rc, CurrentStep: "inner"}
+	child.commandHandler(t.Context())("::save-state name=key::v\n")
+	assert.NotContains(t, child.IntraActionState["inner"], "key")
+	require.ErrorContains(t, child.takeUnsecureCommandError(), "outputs and state")
+	handler("::set-output name=key::\n")
+	assert.Equal(t, int64(maxStoredCommandBytes-1), rc.storedCommandBytes)
 }
 
 func TestAddpath(t *testing.T) {
@@ -195,7 +207,7 @@ func TestCommandLogWriter(t *testing.T) {
 	}{
 		{
 			name:  "mask commands decode modern and legacy escapes once",
-			steps: [][]string{{"::add-mask::%25", "##[add-mask]alpha beta%3Bgamma%5Ddelta%250A"}},
+			steps: [][]string{{"::add-mask::%25", "::add-mask::%25", "##[add-mask]alpha beta%3Bgamma%5Ddelta%250A"}},
 			masks: []string{"%", "alpha beta;gamma]delta%0A"},
 		},
 		{
