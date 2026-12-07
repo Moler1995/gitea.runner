@@ -40,6 +40,8 @@ var nodeBuilds = []nodeBuild{
 	{"linux", "amd64", "/lib64/ld-linux-x86-64.so.2", "linux-x64", "24.22.3", "061ec3e3062115705b56b51fa9cc330ab50d34b6969387d4e4b1a50c6809acc2"},
 	// renovate: datasource=custom.nodejs
 	{"linux", "arm64", "/lib/ld-linux-aarch64.so.1", "linux-arm64", "24.22.3", "261af2af250dfd7e9f25cf151d1b2713a0adf8f10a9ad116c4947f68627affe8"},
+	// renovate: datasource=custom.nodejs
+	{"linux", "s390x", "/lib/ld64.so.1", "linux-s390x", "24.22.3", "d8f84397c1478c0ed0c1b29343626ed0f5f1a0985df0c5975c30f0c03836631f"},
 	// renovate: datasource=custom.alpine-nodejs
 	{"linux", "amd64", "/lib/ld-musl-x86_64.so.1", "alpine-x64", "24.22.3", "07fae3d6173ae8bc6529df8a4b3c070d80f94e95bd816982c4af253acf7c2b51"},
 	// renovate: datasource=custom.nodejs
