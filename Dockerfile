@@ -19,7 +19,7 @@ RUN --mount=type=cache,target=/go/pkg/mod \
 ### DIND VARIANT
 #
 #
-FROM docker:29.10.0-dind AS dind
+FROM docker:29.10.1-dind AS dind
 
 ARG VERSION=dev
 

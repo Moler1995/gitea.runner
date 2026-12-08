@@ -12,10 +12,11 @@
   ],
   "customDatasources": {
     "nodejs": {
+      "description": "Lists the current release with an empty digest, else Renovate warns it has none",
       "format": "plain",
       "defaultRegistryUrlTemplate": "https://nodejs.org/dist/latest-v{{replace '[.].+' '' currentValue}}.x/SHASUMS256.txt",
       "transformTemplates": [
-        '{"releases": [{"version": $match(releases[0].version, /node-v([0-9.]+)-/).groups[0], "digest": $substringBefore(releases[$contains(version, /  (node-v[0-9.]+-)?{{packageName}}([.]tar[.]gz|[/]node[.]exe)$/)].version, " ")}]}',
+        '{"releases": [{"version": $match(releases[0].version, /node-v([0-9.]+)-/).groups[0], "digest": $substringBefore(releases[$contains(version, /  (node-v[0-9.]+-)?{{packageName}}([.]tar[.]gz|[/]node[.]exe)$/)].version, " ")}, {"version": "{{currentValue}}", "digest": ""}]}',
       ],
     },
     "alpine-nodejs": {
