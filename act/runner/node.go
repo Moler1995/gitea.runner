@@ -37,21 +37,21 @@ func (build nodeBuild) release() string { return "node-v" + build.version + "-" 
 
 var nodeBuilds = []nodeBuild{
 	// renovate: datasource=custom.nodejs
-	{"linux", "amd64", "/lib64/ld-linux-x86-64.so.2", "linux-x64", "24.23.0", "87245483164e626bcc267117435d5642609c53df37a26cc51d9545cc9956b49a"},
+	{"linux", "amd64", "/lib64/ld-linux-x86-64.so.2", "linux-x64", "24.24.0", "dde10a3a9dc4b3a942ecd0aef322dd9ed3ad869eebe7988cfba8101efd6ea937"},
 	// renovate: datasource=custom.nodejs
-	{"linux", "arm64", "/lib/ld-linux-aarch64.so.1", "linux-arm64", "24.23.0", "bf65da170e4379961830989f2ae8e56cc537797ff836568da955ea66a267a7fd"},
+	{"linux", "arm64", "/lib/ld-linux-aarch64.so.1", "linux-arm64", "24.24.0", "b6f6681e3560e4d61ffbcd6686e25640624276f4b6b28015647bbeee0fb9a5a8"},
 	// renovate: datasource=custom.nodejs
-	{"linux", "s390x", "/lib/ld64.so.1", "linux-s390x", "24.23.0", "76cce1c97eef36d90c92d108a99fc298731f61230912f6fe1320f9a585b894b6"},
+	{"linux", "s390x", "/lib/ld64.so.1", "linux-s390x", "24.24.0", "0cd256faf09392721d3ca227f89df0a373f34305da51dbe26617dec9eb2fd98f"},
 	// renovate: datasource=custom.alpine-nodejs
-	{"linux", "amd64", "/lib/ld-musl-x86_64.so.1", "alpine-x64", "24.22.3", "07fae3d6173ae8bc6529df8a4b3c070d80f94e95bd816982c4af253acf7c2b51"},
+	{"linux", "amd64", "/lib/ld-musl-x86_64.so.1", "alpine-x64", "24.24.0", "c3fa4cccc09e63e59d5280fcc26bfccfc2eeea390e9878bcbed71a2a948a6172"},
 	// renovate: datasource=custom.nodejs
-	{"darwin", "amd64", "", "darwin-x64", "24.23.0", "fea7684ed898b204119a840a8283e7062eb61c5a185c1965996d2ebfc36ef666"},
+	{"darwin", "amd64", "", "darwin-x64", "24.24.0", "584e8ea7a28ae61bd74d550c23883026b6febf7c0def35588a0ff62128875272"},
 	// renovate: datasource=custom.nodejs
-	{"darwin", "arm64", "", "darwin-arm64", "24.23.0", "fceeebf57c1f4f18aa6aa92114e60e3a55fa8a31210fffac52a2886b24a957c6"},
+	{"darwin", "arm64", "", "darwin-arm64", "24.24.0", "a729e07b7a04780eaf657544ab0a6d6c25a64a06f835cbc4caf50d9fe4126e14"},
 	// renovate: datasource=custom.nodejs
-	{"windows", "amd64", "", "win-x64", "24.23.0", "1a86b01b32f129527aaf4226c334a8f75a0d318fd021c9f05112f3b8bac08c25"},
+	{"windows", "amd64", "", "win-x64", "24.24.0", "48d1892809ac34d21aed7b21b3fbf6d6a4273b34a6637215e02f2d8fcefcb38e"},
 	// renovate: datasource=custom.nodejs
-	{"windows", "arm64", "", "win-arm64", "24.23.0", "b0cb4f8d5abca68fcdca28271d3971b0619e7d395e44141b0171149b8d54e77d"},
+	{"windows", "arm64", "", "win-arm64", "24.24.0", "d195496fd982b3eb399836039a4e94a110c887aa500d33ac3e4c0a4f347de096"},
 }
 
 // nodeBuildsFor returns the pinned builds, or for a runner.node_version override the same builds at that version.
