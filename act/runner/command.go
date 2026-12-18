@@ -278,6 +278,11 @@ func (rc *RunContext) setOutput(ctx context.Context, kvPairs map[string]string, 
 		common.Logger(ctx).Infof("No outputs registered for step '%s'", stepID)
 		return
 	}
+	if _, exists := result.Outputs[kvPairs["name"]]; exists && rc.Parent == nil {
+		if phase, _ := ctx.Value(stepPhaseKey{}).(stepPhase); phase.stage == stepStagePost {
+			return // a post step adds outputs but keeps the main step's
+		}
+	}
 
 	rc.storeCommandValue(result.Outputs, kvPairs["name"], arg)
 }

@@ -7,6 +7,7 @@ package common
 import (
 	"io"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -15,14 +16,14 @@ import (
 
 func TestLineWriterBuffersAndFlushesLines(t *testing.T) {
 	var lines []string
-	lineWriter := NewLineWriter(func(s string) bool {
+	stdout, stderr := NewLineWriters(func(s string) bool {
 		lines = append(lines, s)
 		return true
 	})
 
 	assert := assert.New(t)
 	write := func(s string) {
-		n, err := lineWriter.Write([]byte(s))
+		n, err := stdout.Write([]byte(s))
 		require.NoError(t, err)
 		assert.Equal(len(s), n, s)
 	}
@@ -33,20 +34,29 @@ func TestLineWriterBuffersAndFlushesLines(t *testing.T) {
 	write("world!!\nextra")
 	write(" line\n and another\nlast")
 	write(" line\n")
+	write("progress\r")
 	write("no newline here...")
 
 	expected := []string{"hello world!!\n", "extra line\n", " and another\n", "last line\n"}
 	assert.Equal(expected, lines)
 
-	FlushWriter(lineWriter)
-	expected = append(expected, "no newline here...")
+	FlushWriter(stdout)
+	expected = append(expected, "progress\rno newline here...")
 	assert.Equal(expected, lines)
 
-	FlushWriter(lineWriter)
+	FlushWriter(stdout)
 	assert.Equal(expected, lines)
 
 	write(strings.Repeat("x", MaxLineSize+1) + "\nnext\n")
 	assert.Equal([]string{"[output line longer than 16 MiB omitted]\n", "next\n"}, lines[len(lines)-2:])
+
+	write("out")
+	_, _ = io.WriteString(stderr, "err")
+	var writers sync.WaitGroup
+	writers.Go(func() { _, _ = io.WriteString(stderr, "\n") })
+	write("\n")
+	writers.Wait()
+	assert.ElementsMatch([]string{"out\n", "err\n"}, lines[len(lines)-2:])
 }
 
 func TestFlushWriterIgnoresNonFlusher(t *testing.T) {

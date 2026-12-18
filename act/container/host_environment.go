@@ -19,6 +19,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"gitea.com/gitea/runner/act/common"
@@ -348,7 +349,7 @@ func (e *HostEnvironment) exec(ctx context.Context, command []string, cmdline st
 	}
 	defer e.thread.start(func() { err = cmd.Start() })()
 	if err != nil {
-		return err
+		return fmt.Errorf("starting process in working directory %q: %w", wd, err)
 	}
 	if tracked {
 		if err := e.processGroup(ctx).Assign(cmd.Process); err != nil {
@@ -374,6 +375,9 @@ func (e *HostEnvironment) exec(ctx context.Context, command []string, cmdline st
 		ppty = nil
 	}
 	if exitErr, ok := errors.AsType[*exec.ExitError](err); ok {
+		if status, ok := exitErr.Sys().(syscall.WaitStatus); ok && status.Signaled() {
+			return ExitCodeError(128 + status.Signal())
+		}
 		return ExitCodeError(exitErr.ExitCode())
 	}
 	return err
@@ -494,10 +498,7 @@ func (e *HostEnvironment) GetActPath() string {
 }
 
 func (*HostEnvironment) GetPathVariableName() string {
-	switch runtime.GOOS {
-	case "plan9":
-		return "path"
-	case "windows":
+	if runtime.GOOS == "windows" {
 		return "Path" // Actually we need a case insensitive map
 	}
 	return "PATH"

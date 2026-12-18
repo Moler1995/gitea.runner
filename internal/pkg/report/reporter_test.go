@@ -29,9 +29,11 @@ import (
 	"gitea.dev/actionslib/pkg/model"
 	"gitea.dev/actionslib/pkg/protocol"
 	runnerv1 "gitea.dev/actionslib/runner/v1"
+	dto "github.com/prometheus/client_model/go"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/structpb"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
@@ -115,7 +117,7 @@ func TestReporter_EphemeralRunnerDeletion(t *testing.T) {
 			}, nil
 		},
 	)
-	client.On("UpdateTask", mock.Anything, mock.Anything).Maybe().Return(
+	client.On("UpdateTask", mock.Anything, mock.Anything).Return(
 		func(_ context.Context, req *runnerv1.UpdateTaskRequest) (*runnerv1.UpdateTaskResponse, error) {
 			if req.State != nil && req.State.Result != runnerv1.Result_RESULT_UNSPECIFIED {
 				runnerDeleted = true
@@ -133,30 +135,17 @@ func TestReporter_EphemeralRunnerDeletion(t *testing.T) {
 		Data:    map[string]any{"stage": "Main", "stepNumber": 0, "raw_output": true},
 	}))
 
-	require.NoError(t, reporter.ReportLog(false))
-
-	reporter.stateMu.Lock()
-	reporter.closed = true
-	for _, v := range reporter.state.Steps {
-		if v.Result == runnerv1.Result_RESULT_UNSPECIFIED {
-			v.Result = runnerv1.Result_RESULT_CANCELLED
-		}
-	}
-	reporter.state.Result = runnerv1.Result_RESULT_FAILURE
-	reporter.logRows = append(reporter.logRows, &runnerv1.LogRow{
-		Time:    timestamppb.Now(),
-		Content: "Early termination",
-	})
-	reporter.state.StoppedAt = timestamppb.Now()
-	reporter.stateMu.Unlock()
-
+	_, err := reporter.reportLog()
+	require.NoError(t, err)
+	require.NoError(t, fire(reporter, logEntry{Message: "Early termination", Data: map[string]any{"jobResult": "failure"}}))
 	require.NoError(t, reporter.ReportState(false))
 	assert.False(t, runnerDeleted, "runner must not be deleted by RunDaemon's ReportState")
 
-	require.NoError(t, reporter.ReportLog(false))
+	_, err = reporter.reportLog()
+	require.NoError(t, err)
 	close(reporter.daemon)
-	require.NoError(t, reporter.ReportLog(true), "final log upload must not fail: runner should not be deleted before Close finishes sending logs")
-	require.NoError(t, reporter.ReportState(true), "final state update should work: runner should not be deleted before Close finishes sending logs")
+	require.NoError(t, reporter.Close(nil))
+	assert.True(t, runnerDeleted)
 }
 
 func TestReporter_RunDaemonClose_Race(t *testing.T) {
@@ -195,48 +184,40 @@ func TestReporter_RunDaemonClose_Race(t *testing.T) {
 }
 
 func TestReporter_LogFlush(t *testing.T) {
-	for _, tc := range []struct {
-		name       string
-		maxLatency time.Duration
-		batchSize  int
-		messages   []string
-	}{
-		{"max latency timer", 100 * time.Millisecond, 1000, []string{"single log line"}},
-		{"batch size", 10 * time.Second, 5, []string{"log line 0", "log line 1", "log line 2", "log line 3", "log line 4"}},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			synctest.Test(t, func(t *testing.T) {
-				var updateLogCalls atomic.Int64
-				client := mocks.NewClient(t)
-				client.On("UpdateLog", mock.Anything, mock.Anything).Return(
-					func(_ctx context.Context, req *runnerv1.UpdateLogRequest) (*runnerv1.UpdateLogResponse, error) {
-						updateLogCalls.Add(1)
-						return &runnerv1.UpdateLogResponse{AckIndex: req.Index + int64(len(req.Rows))}, nil
-					},
-				)
-				client.On("UpdateTask", mock.Anything, mock.Anything).Maybe().Return(&runnerv1.UpdateTaskResponse{}, nil)
-
-				cfg, _ := config.LoadDefault("")
-				cfg.Runner.LogReportInterval = 10 * time.Second
-				cfg.Runner.LogReportMaxLatency = tc.maxLatency
-				cfg.Runner.LogReportBatchSize = tc.batchSize
-				reporter := newTestReporter(t, client, cfg)
-				reporter.ResetSteps(newTestSteps(1))
-				reporter.RunDaemon()
-				defer func() { require.NoError(t, reporter.Close(nil)) }()
-
-				for _, message := range tc.messages {
-					require.NoError(t, fire(reporter, logEntry{
-						Message: message,
-						Data:    map[string]any{"stage": "Main", "stepNumber": 0, "raw_output": true},
-					}))
-				}
-				assert.Eventually(t, func() bool {
-					return updateLogCalls.Load() > 0
-				}, 500*time.Millisecond, 10*time.Millisecond, "logs must flush before the periodic timers")
-			})
+	synctest.Test(t, func(t *testing.T) {
+		updates := make(chan string, 3)
+		client := mocks.NewClient(t)
+		client.On("UpdateLog", mock.Anything, mock.Anything).Return(func(_ctx context.Context, req *runnerv1.UpdateLogRequest) (*runnerv1.UpdateLogResponse, error) {
+			updates <- fmt.Sprintf("log %d", len(req.Rows))
+			return &runnerv1.UpdateLogResponse{AckIndex: req.Index + int64(len(req.Rows))}, nil
 		})
-	}
+		client.On("UpdateTask", mock.Anything, mock.Anything).Return(func(_ctx context.Context, _req *runnerv1.UpdateTaskRequest) (*runnerv1.UpdateTaskResponse, error) {
+			updates <- "state"
+			return &runnerv1.UpdateTaskResponse{}, nil
+		})
+
+		cfg, _ := config.LoadDefault("")
+		cfg.Runner.LogReportBatchSize = 8
+		cfg.Runner.LogReportLevel = "info"
+		reporter := newTestReporter(t, client, cfg)
+		row := strings.Repeat("x", 64<<10)
+		for range cfg.Runner.LogReportBatchSize {
+			require.NoError(t, fire(reporter, logEntry{Message: row, Level: logging.LevelInfo}))
+		}
+		start := time.Now()
+		reporter.RunDaemon()
+		defer func() { require.NoError(t, reporter.Close(nil)) }()
+
+		synctest.Wait()
+		require.Equal(t, "log 7", <-updates)
+		require.Equal(t, "state", <-updates)
+		require.Equal(t, "log 1", <-updates)
+		require.Zero(t, time.Since(start))
+
+		require.NoError(t, fire(reporter, logEntry{Message: "last", Level: logging.LevelInfo}))
+		require.Equal(t, "log 1", <-updates)
+		require.Equal(t, cfg.Runner.LogReportMaxLatency, time.Since(start))
+	})
 }
 
 func TestReporter_StateChangedNotLostDuringReport(t *testing.T) {
@@ -413,33 +394,30 @@ func TestReporter_CloseFinalizesLogWithoutRows(t *testing.T) {
 
 func TestReporter_StateHeartbeat(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		var updateTaskCalls atomic.Int64
-
+		var calls []time.Time
 		client := mocks.NewClient(t)
-		client.On("UpdateTask", mock.Anything, mock.Anything).Return(
-			func(_ context.Context, _ *runnerv1.UpdateTaskRequest) (*runnerv1.UpdateTaskResponse, error) {
-				updateTaskCalls.Add(1)
+		cfg, _ := config.LoadDefault("")
+		cfg.Runner.StateReportInterval = time.Second
+		reporter := newTestReporter(t, client, cfg)
+		client.On("UpdateTask", reporter.ctx, mock.Anything).Return(
+			func(_ctx context.Context, _req *runnerv1.UpdateTaskRequest) (*runnerv1.UpdateTaskResponse, error) {
+				calls = append(calls, time.Now())
+				<-time.After(100 * time.Millisecond)
 				return &runnerv1.UpdateTaskResponse{}, nil
 			},
 		)
 
-		cfg, _ := config.LoadDefault("")
-		cfg.Runner.StateReportInterval = 50 * time.Millisecond
-		reporter := newTestReporter(t, client, cfg)
-		reporter.ResetSteps(newTestSteps(1))
+		reporter.RunDaemon()
+		synctest.Wait()
 
-		reporter.stateMu.Lock()
-		reporter.stateChanged = true
-		reporter.stateMu.Unlock()
+		<-time.After(200 * time.Millisecond)
+		start := time.Now()
 		require.NoError(t, reporter.ReportState(false))
-		require.Equal(t, int64(1), updateTaskCalls.Load())
-
 		require.NoError(t, reporter.ReportState(false))
-		assert.Equal(t, int64(1), updateTaskCalls.Load(), "no-op ReportState within stateReportInterval must skip")
-
-		<-time.After(2 * cfg.Runner.StateReportInterval)
-		require.NoError(t, reporter.ReportState(false))
-		assert.Equal(t, int64(2), updateTaskCalls.Load(), "ReportState must heartbeat after stateReportInterval even with no state change")
+		<-time.After(2 * time.Second)
+		reporter.StopHeartbeats()
+		<-reporter.daemon
+		assert.Equal(t, []time.Time{start, start.Add(time.Second), start.Add(2 * time.Second)}, calls)
 	})
 }
 
@@ -592,14 +570,20 @@ func TestReporter_StopHeartbeats(t *testing.T) {
 }
 
 func TestAppendLogRow(t *testing.T) {
-	r := &Reporter{logReplacer: strings.NewReplacer("supersecret", "***")}
-	r.appendLogRow(&runnerv1.LogRow{Time: timestamppb.Now(), Content: "hello supersecret"})
+	r := &Reporter{state: &runnerv1.TaskState{}}
+	r.AddMask("supersecret")
+	r.Logf("hello supersecret")
 	require.Len(t, r.logRows, 1)
 	assert.Equal(t, "hello ***", r.logRows[0].Content)
 
-	r = &Reporter{logReplacer: strings.NewReplacer("a?b", "***")}
-	r.appendLogRow(&runnerv1.LogRow{Time: timestamppb.Now(), Content: "a\xffb"})
-	assert.Equal(t, "***", r.logRows[0].Content)
+	r.AddMask("a\uFFFDb")
+	r.AddMask("c\xffd")
+	r.Logf("a\xffb c\xffd caf\xff")
+	assert.Equal(t, "*** *** caf\uFFFD", r.logRows[1].Content)
+
+	prefix := strings.Repeat("x", 65535)
+	r.Logf("%sé", prefix)
+	assert.Equal(t, prefix, r.logRows[2].Content)
 
 	assert.Equal(t, "::debug::d%0Anext", logRow(logging.Record{Message: "::debug::d%0Anext\r\n"}).Content)
 }
@@ -638,10 +622,8 @@ func TestReporter_SetOutputs(t *testing.T) {
 	_, ok = r.outputs["leaky"]
 	assert.False(t, ok)
 
-	r.SetOutputs(map[string]string{"binary": "caf\xff"})
-	got, ok = r.outputs["binary"]
-	require.True(t, ok)
-	assert.Equal(t, "caf\xff", got.value)
+	r.SetOutputs(map[string]string{"expanded": longValue[:protocol.MaxOutputValueLength-1] + "\xff"})
+	assert.NotContains(t, r.outputs, "expanded")
 
 	r.SetOutputs(map[string]string{"atlimit": longValue[:protocol.MaxOutputValueLength]})
 	got, ok = r.outputs["atlimit"]
@@ -668,6 +650,8 @@ func TestReporter_OutputsSentOnce(t *testing.T) {
 	var reported []map[string]string
 	client.On("UpdateTask", mock.Anything, mock.Anything).Return(
 		func(_ context.Context, req *runnerv1.UpdateTaskRequest) (*runnerv1.UpdateTaskResponse, error) {
+			_, err := proto.Marshal(req)
+			require.NoError(t, err)
 			reported = append(reported, req.Outputs)
 			return &runnerv1.UpdateTaskResponse{SentOutputs: slices.Collect(maps.Keys(req.Outputs))}, nil
 		})
@@ -679,10 +663,11 @@ func TestReporter_OutputsSentOnce(t *testing.T) {
 	require.NoError(t, r.ReportState(false))
 	assert.True(t, r.outputs["foo"].sent)
 
+	r.SetOutputs(map[string]string{"binary\xff": "caf\xff", "valid": "café"})
 	require.NoError(t, r.ReportState(true))
 	require.Len(t, reported, 2)
 	assert.Equal(t, map[string]string{"foo": "bar"}, reported[0])
-	assert.Empty(t, reported[1])
+	assert.Equal(t, map[string]string{"binary\uFFFD": "caf\uFFFD", "valid": "café"}, reported[1])
 }
 
 func TestReporter_EffectiveCloseTimeout(t *testing.T) {
@@ -752,23 +737,46 @@ func TestReporter_masksEncodedSecrets(t *testing.T) {
 	}
 }
 
-func TestReporter_AckIndexBeyondBuffer(t *testing.T) {
+func TestReporter_LogBatches(t *testing.T) {
 	client := mocks.NewClient(t)
-	client.On("UpdateLog", mock.Anything, mock.Anything).Return(func(_ context.Context, _ *runnerv1.UpdateLogRequest) (*runnerv1.UpdateLogResponse, error) {
-		return &runnerv1.UpdateLogResponse{AckIndex: 1000}, nil
-	})
-
 	cfg, _ := config.LoadDefault("")
 	reporter := newTestReporter(t, client, cfg)
-	reporter.ResetSteps(newTestSteps(1))
+	close(reporter.daemon)
+	reporter.state.Result = runnerv1.Result_RESULT_SUCCESS
 
-	require.NoError(t, fire(reporter, logEntry{
-		Message: "hello",
-		Data:    map[string]any{"stage": "Main", "stepNumber": 0, "raw_output": true},
-		Level:   logging.LevelInfo,
-	}))
+	reporter.Logf("first")
+	row := strings.Repeat("x", 64<<10)
+	for range 8 {
+		reporter.Logf("%s", row)
+	}
+	queued := reporter.logRows
+	client.On("UpdateLog", reporter.ctx, mock.Anything).Once().Return(&runnerv1.UpdateLogResponse{AckIndex: 1}, nil)
+	_, err := reporter.reportLog()
+	require.NoError(t, err)
+	client.On("UpdateLog", reporter.ctx, mock.Anything).Once().Return(nil, errors.New("offline"))
+	_, err = reporter.reportLog()
+	require.ErrorContains(t, err, "offline")
+	assert.Nil(t, queued[0])
+	assert.Len(t, reporter.logRows, len(queued)-1)
 
-	require.NoError(t, reporter.ReportLog(false))
+	next := 1
+	client.On("UpdateLog", mock.Anything, mock.Anything).Return(func(ctx context.Context, req *runnerv1.UpdateLogRequest) (*runnerv1.UpdateLogResponse, error) {
+		require.EqualValues(t, next, req.Index)
+		require.NotEmpty(t, req.Rows)
+		require.LessOrEqual(t, proto.Size(req), 512<<10)
+		for _, row := range req.Rows {
+			assert.Same(t, queued[next], row)
+			next++
+		}
+		assert.Equal(t, next == len(queued), req.NoMore)
+		return &runnerv1.UpdateLogResponse{AckIndex: 1000}, nil
+	})
+	client.On("UpdateTask", mock.Anything, mock.Anything).Return(&runnerv1.UpdateTaskResponse{}, nil)
+	require.NoError(t, reporter.Close(nil))
+	assert.Equal(t, len(queued), next)
+	assert.Equal(t, len(queued), reporter.logOffset)
+	assert.Nil(t, reporter.logRows)
+	assert.Nil(t, queued[len(queued)-1])
 }
 
 func TestReporter_CloseWithStuckDaemon(t *testing.T) {
@@ -965,6 +973,42 @@ func TestReporter_FlushWithoutAckedRowsSkipsState(t *testing.T) {
 
 	reporter.Logf("row")
 	reporter.reportLogWithState()
+}
+
+func TestReporter_LogBuffer(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		buffered := func() float64 {
+			var gauge dto.Metric
+			require.NoError(t, metrics.ReportLogBufferRows.Write(&gauge))
+			return gauge.GetGauge().GetValue()
+		}
+		initial := buffered()
+		client := mocks.NewClient(t)
+		cfg, _ := config.LoadDefault("")
+		cfg.Runner.ReportCloseTimeout = time.Millisecond
+		first := newTestReporter(t, client, cfg)
+		second := newTestReporter(t, client, cfg)
+		first.Logf("one")
+		second.Logf("two")
+		client.On("UpdateLog", mock.Anything, mock.Anything).Once().Return(nil, errors.New("offline"))
+		_, err := first.reportLog()
+		require.Error(t, err)
+		assert.InDelta(t, initial+2, buffered(), 0)
+
+		client.On("UpdateLog", mock.Anything, mock.Anything).Once().Return(&runnerv1.UpdateLogResponse{AckIndex: 1}, nil)
+		_, err = second.reportLog()
+		require.NoError(t, err)
+		assert.InDelta(t, initial+1, buffered(), 0)
+
+		client.On("UpdateLog", mock.Anything, mock.Anything).Return(nil, errors.New("offline"))
+		client.On("UpdateTask", mock.Anything, mock.Anything).Return(&runnerv1.UpdateTaskResponse{}, nil)
+		close(first.daemon)
+		require.Error(t, first.Close(nil))
+		first.Logf("late")
+		require.NoError(t, fire(first, logEntry{Message: "late", Level: logging.LevelError}))
+		assert.InDelta(t, initial, buffered(), 0)
+		assert.Nil(t, first.logRows)
+	})
 }
 
 func newTestReporter(t *testing.T, client *mocks.Client, cfg *config.Config) *Reporter {

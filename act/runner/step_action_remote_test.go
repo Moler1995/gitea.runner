@@ -133,24 +133,46 @@ func TestStepActionRemote(t *testing.T) {
 		})
 	}
 
-	t.Run("refreshes composite inputs without leaking environment", func(t *testing.T) {
+	t.Run("refreshes composite inputs between pre and main", func(t *testing.T) {
+		dir := t.TempDir()
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "action.yml"), []byte("inputs: {value: {}}\nruns: {using: node24, pre: pre.js, main: main.js}"), 0o600))
+		setFetch(t, func(_ctx context.Context, _input git.NewGitCloneExecutorInput) (string, string, error) {
+			return dir, "", nil
+		})
+		copies := &containerMock{}
+		copies.On("CopyDir", mock.Anything, dir+"/", false, true).Return(noopExecutor)
+		child := &hookContainer{}
+		child.ExecutionsEnvironment = copies
+		job := makeTestRC(t, "{}")
+		job.JobContainer = child
+		job.Env["INPUT_SHARED"], job.Env["INPUT_UNDECLARED"] = "stale", "stale"
 		step := &stepActionRemote{
 			Step:         &model.Step{Uses: "org/composite@v1"},
-			RunContext:   &RunContext{Config: &Config{ActionCacheDir: t.TempDir(), PresetGitHubContext: &model.GithubContext{}}, Run: &model.Run{JobID: "job", Workflow: &model.Workflow{Jobs: map[string]*model.Job{"job": {}}}}, JobContainer: &jobContainerMock{}},
-			action:       &model.Action{},
-			env:          map[string]string{"INPUT_SHARED": "stale", "INPUT_UNDECLARED": "stale"},
+			RunContext:   job,
+			action:       &model.Action{Inputs: map[string]model.Input{"shared": {}}, Runs: model.ActionRuns{Using: "composite", Steps: []model.Step{{Uses: "org/child@v1"}}}},
+			actionDir:    dir,
+			runAction:    runActionImpl,
 			remoteAction: mustNewRemoteAction(t, "org/composite@v1"),
 		}
-
-		for _, value := range []string{"first", "second"} {
-			composite := step.getCompositeRunContext(t.Context(), map[string]string{"SHARED": value})
-			assert.Equal(t, map[string]any{"shared": value}, composite.actionInputs)
-			assert.NotContains(t, composite.Env, "INPUT_SHARED")
+		require.NoError(t, step.action.Runs.Steps[0].RawWith.Encode(map[string]string{"value": "${{ inputs.shared }}"}))
+		check := func(run common.Executor, value string) {
+			t.Helper()
+			step.Step.With = map[string]string{"SHARED": value}
+			require.NoError(t, run(t.Context()))
+			require.Equal(t, value, child.env["INPUT_VALUE"])
+			assert.Equal(t, map[string]any{"shared": value}, step.compositeRunContext.actionInputs)
+			assert.NotContains(t, step.compositeRunContext.Env, "INPUT_SHARED")
 		}
+		check(step.pre(), "first")
+		check(step.main(), "second")
 	})
 }
 
 func TestStepActionRemotePrepare(t *testing.T) {
+	writeNodeAction := func(dir string) {
+		require.NoError(t, os.MkdirAll(dir, 0o755))
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "action.yml"), []byte("runs: {using: node24, main: index.js}"), 0o600))
+	}
 	var fetched, read []string
 	setFetch(t, func(_ctx context.Context, input git.NewGitCloneExecutorInput) (string, string, error) {
 		fetched = append(fetched, input.URL+"@"+input.Ref)
@@ -162,7 +184,11 @@ func TestStepActionRemotePrepare(t *testing.T) {
 		if input.Ref == "missing" {
 			return "", "", assert.AnError
 		}
-		return filepath.Join(input.Dir, "commit"), "sha-" + input.Ref, nil
+		dir := filepath.Join(input.Dir, "commit")
+		if input.Ref == "v2" {
+			writeNodeAction(dir)
+		}
+		return dir, "sha-" + input.Ref, nil
 	})
 	newJob := func(instance string) *RunContext {
 		rc := makeTestRC(t, "{}")
@@ -181,7 +207,9 @@ func TestStepActionRemotePrepare(t *testing.T) {
 	job.Config.DefaultActionInstance = "github.com"
 	job.Config.PresetGitHubContext = &model.GithubContext{Repository: "owner/workflow", Sha: "workflow-sha", Token: "job-token"}
 	job.Config.Secrets = map[string]string{"checkout": "https://github.com/actions/checkout@v1"}
-	job.JobContainer = &container.HostEnvironment{ActPath: t.TempDir()}
+	job.Config.Workdir = t.TempDir()
+	workspace := t.TempDir()
+	job.JobContainer = &container.HostEnvironment{ActPath: t.TempDir(), Workdir: job.Config.Workdir, Path: workspace}
 	job.Env["GITHUB_ACTION_REPOSITORY"], job.Env["GITHUB_ACTION_REF"] = "other/repo", "other-ref"
 	workflow := newRemotePreparers(job, "$/build")
 	require.NoError(t, printPrepareActions(job, workflow)(t.Context()))
@@ -193,25 +221,42 @@ func TestStepActionRemotePrepare(t *testing.T) {
 	require.NoError(t, err)
 	root, err := prepare(job, "org/repo@v1")
 	require.NoError(t, err)
-	root.env = job.Env
-	root.action.Runs.Steps = []model.Step{{Uses: "${{ github.action_repository }}/save@${{ github.action_ref }}"}}
+	root.runAction = runActionImpl
+	root.action.Inputs = map[string]model.Input{"target": {}}
+	root.action.Runs = model.ActionRuns{Using: "composite", Steps: []model.Step{
+		{Uses: "org/repo/save@v1", If: yaml.Node{Value: "false"}},
+		{Uses: "${{ github.action_repository }}/save@${{ github.action_ref }}", If: yaml.Node{Value: "false"}},
+	}}
+	require.NoError(t, root.Step.RawWith.Encode(map[string]string{"target": "${{ fromJSON(steps.plan.outputs.spec).target }}"}))
 	require.NoError(t, os.MkdirAll(filepath.Join(root.actionDir, "save"), 0o755))
-	require.NoError(t, os.WriteFile(filepath.Join(root.actionDir, "save", "action.yml"), []byte("runs: {using: composite, steps: [{uses: \"$/restore\"}, {uses: \"self:owner/workflow/build@workflow-sha\"}]}"), 0o600))
-	for _, actionDir := range []string{filepath.Join(root.actionDir, "restore"), filepath.Join(workflow[0].(*stepActionRemote).actionDir, "build")} {
-		require.NoError(t, os.MkdirAll(actionDir, 0o755))
-		require.NoError(t, os.WriteFile(filepath.Join(actionDir, "action.yml"), []byte("runs: {using: node24, main: index.js}"), 0o600))
-	}
-	composite := root.getCompositeRunContext(t.Context(), nil)
-	require.NoError(t, root.compositeSteps.pre(t.Context()))
-	local := &stepActionLocal{Step: &model.Step{Uses: "./local"}, RunContext: composite, action: &model.Action{Runs: model.ActionRuns{Steps: []model.Step{{Uses: "$/build"}}}}}
+	require.NoError(t, os.WriteFile(filepath.Join(root.actionDir, "save", "action.yml"), []byte(`runs:
+  using: composite
+  steps:
+    - uses: $/restore
+    - uses: self:owner/workflow/build@workflow-sha
+    - uses: org/repo@v2
+`), 0o600))
+	writeNodeAction(filepath.Join(root.actionDir, "restore"))
+	writeNodeAction(filepath.Join(workflow[0].(*stepActionRemote).actionDir, "build"))
+	require.NoError(t, root.prepareActionExecutor()(t.Context()))
+	assert.Contains(t, fetched, "https://github.com/org/repo@v2")
+	interpolated := root.compositeSteps.actions[1].(*stepActionRemote)
+	assert.Nil(t, interpolated.action)
+	require.NoError(t, root.pre()(t.Context()))
+	job.StepResults["plan"] = &model.StepResult{Outputs: map[string]string{"spec": `{"target":"web"}`}}
+	require.NoError(t, root.main()(t.Context()))
+	assert.Equal(t, "save@v1", interpolated.remoteAction.Path+"@"+interpolated.remoteAction.Ref)
+	assert.Equal(t, "web", root.compositeRunContext.ExprEval.InterpolateName(t.Context(), "${{ inputs.target }}"))
+	local := &stepActionLocal{Step: &model.Step{Uses: "./local"}, RunContext: root.compositeRunContext, action: &model.Action{Runs: model.ActionRuns{Steps: []model.Step{{Uses: "$/build"}}}}}
 	local.getCompositeRunContext(t.Context(), nil)
-	require.NoError(t, local.compositeSteps.pre(t.Context()))
+	require.NoError(t, local.compositeSteps.prepare(t.Context()))
 	delete(job.Config.Secrets, "checkout")
-	job.Config.BindWorkdir = true
+	require.NoError(t, os.WriteFile(filepath.Join(job.Config.Workdir, "source"), nil, 0o600))
 	var log strings.Builder
 	ctx := common.WithLogger(t.Context(), logging.New(newJobLogHandler(&log, cyan)).With("job", "test"))
 	require.NoError(t, checkout.pre()(ctx))
 	require.NoError(t, checkout.main()(ctx))
+	assert.FileExists(t, filepath.Join(workspace, "source"))
 	assert.Contains(t, log.String(), "::group::Run "+checkoutUses)
 	other, err := prepare(job, "org/repo@v2")
 	require.NoError(t, err)
@@ -231,6 +276,8 @@ func TestStepActionRemotePrepare(t *testing.T) {
 	assert.Equal(t, []string{"org/repo@v1", "sha-v1"}, []string{reference, sha})
 	_, sha = root.actionDownloadInfo()
 	assert.Empty(t, sha)
+	_, sha = other.actionDownloadInfo()
+	assert.Equal(t, "sha-v2", sha)
 
 	_, rootContainerDir := getContainerActionPaths(root)
 	_, restoreContainerDir := getContainerActionPaths(restore)
@@ -441,27 +488,6 @@ func TestStepActionRemotePreResolvesDownloadedCommit(t *testing.T) {
 	reference, sha := sar.actionDownloadInfo()
 	assert.Equal(t, "actions/setup-go@main", reference)
 	assert.Equal(t, wantSha, sha)
-}
-
-func Test_safeFilename(t *testing.T) {
-	tests := []struct {
-		s    string
-		want string
-	}{
-		{
-			s:    "https://test.com/test/",
-			want: "https---test.com-test-",
-		},
-		{
-			s:    `<>:"/\|?*`,
-			want: "---------",
-		},
-	}
-	for _, tt := range tests {
-		t.Run(tt.s, func(t *testing.T) {
-			assert.Equalf(t, tt.want, safeFilename(tt.s), "safeFilename(%v)", tt.s)
-		})
-	}
 }
 
 func TestStepActionRemoteCloneTokenSurvivesNilSecrets(t *testing.T) {

@@ -38,42 +38,38 @@ func (r *Runner) runPostTaskScript(ctx context.Context, reporter *report.Reporte
 	scriptCtx, cancel := postTaskScriptContext(ctx, timeout)
 	defer cancel()
 
-	env := r.postTaskScriptEnv(reporter, task, workdir)
 	logging.Infof("running post-task script %q for task %d", script, task.Id)
-
 	cmd := scriptCommand(scriptCtx, script)
-	cmd.Env = envListFromMap(env)
-
-	stdout := postTaskScriptLogWriter("stdout")
-	stderr := postTaskScriptLogWriter("stderr")
-	cmd.Stdout = stdout
-	cmd.Stderr = stderr
-
-	// Kill the script's whole process tree on cancellation and bound the post-exit
-	// I/O wait, so a backgrounded child inheriting cmd's stdout/stderr pipe can
-	// never hang cmd.Wait() and the runner. See process.TreeKill.
-	treeKill := process.NewTreeKill(cmd)
-
-	if err := cmd.Start(); err != nil {
-		logging.Warnf("post-task script %q for task %d: %v", script, task.Id, err)
-		return
-	}
-	if k, kerr := treeKill.Capture(cmd.Process); kerr != nil {
-		logging.Warnf("post-task script %q for task %d: process tree kill setup failed, falling back to single-process kill: %v", script, task.Id, kerr)
-	} else {
-		defer k.Close()
-	}
-
-	err := cmd.Wait()
-	// Flush any trailing, not-yet-newline-terminated output now that the I/O
-	// copiers have finished (cmd.Wait, bounded by WaitDelay above, guarantees it).
-	common.FlushWriter(stdout)
-	common.FlushWriter(stderr)
+	cmd.Stdout = postTaskScriptLogWriter("stdout")
+	cmd.Stderr = postTaskScriptLogWriter("stderr")
+	err := runScript(cmd, r.postTaskScriptEnv(reporter, task, workdir), func(err error) {
+		logging.Warnf("post-task script %q for task %d: process tree kill setup failed, falling back to single-process kill: %v", script, task.Id, err)
+	})
 	if exitErr, ok := errors.AsType[*exec.ExitError](err); ok {
 		logging.Warnf("post-task script %q for task %d exited with code %d", script, task.Id, exitErr.ExitCode())
 	} else if err != nil {
 		logging.Warnf("post-task script %q for task %d: %v", script, task.Id, err)
 	}
+}
+
+func runScript(cmd *exec.Cmd, env map[string]string, onCaptureError func(error)) error {
+	cmd.Env = make([]string, 0, len(env))
+	for key, value := range env {
+		cmd.Env = append(cmd.Env, key+"="+value)
+	}
+	treeKill := process.NewTreeKill(cmd)
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	if killer, err := treeKill.Capture(cmd.Process); err == nil {
+		defer killer.Close()
+	} else if onCaptureError != nil {
+		onCaptureError(err)
+	}
+	err := cmd.Wait()
+	common.FlushWriter(cmd.Stdout)
+	common.FlushWriter(cmd.Stderr)
+	return err
 }
 
 func scriptCommand(ctx context.Context, script string) *exec.Cmd { // Windows batch files need cmd.exe, CreateProcess cannot start them
@@ -114,20 +110,6 @@ func (r *Runner) postTaskScriptEnv(reporter *report.Reporter, task *runnerv1.Tas
 	return env
 }
 
-func envListFromMap(env map[string]string) []string {
-	envList := make([]string, 0, len(env))
-	for key, value := range env {
-		envList = append(envList, key+"="+value)
-	}
-	return envList
-}
-
-// postTaskScriptLogWriter returns an io.Writer that logs the script's output one
-// line at a time, tagged with the stream name. It is passed as cmd.Stdout/Stderr
-// (rather than a StdoutPipe) so that cmd.WaitDelay governs the copying goroutine:
-// a backgrounded process holding the pipe open can never block cmd.Wait()
-// indefinitely. Flush any trailing partial line with common.FlushWriter after
-// cmd.Wait() returns.
 func postTaskScriptLogWriter(stream string) io.Writer {
 	return common.NewLineWriter(func(line string) bool {
 		logging.Infof("post-task script %s: %s", stream, strings.TrimRight(line, "\r\n"))

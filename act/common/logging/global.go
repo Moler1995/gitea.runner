@@ -28,7 +28,7 @@ var (
 )
 
 func init() {
-	std.Store(New(NewSlogHandler(&consoleHandler{c: stdState})))
+	std.Store(New(&consoleHandler{c: stdState}))
 }
 
 // Default returns the process-wide Logger.

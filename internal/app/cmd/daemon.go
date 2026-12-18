@@ -26,7 +26,6 @@ import (
 	"gitea.com/gitea/runner/internal/pkg/config"
 	"gitea.com/gitea/runner/internal/pkg/envcheck"
 	"gitea.com/gitea/runner/internal/pkg/labels"
-	"gitea.com/gitea/runner/internal/pkg/lock"
 	"gitea.com/gitea/runner/internal/pkg/metrics"
 	"gitea.com/gitea/runner/internal/pkg/report"
 	"gitea.com/gitea/runner/internal/pkg/telemetry"
@@ -48,32 +47,18 @@ func runDaemon(ctx context.Context, daemArgs *daemonArgs, configFile *string) fu
 		initLogging(cfg)
 		logging.Info("Starting runner daemon")
 
+		unlock, err := lockRunnerFile(cfg.Runner.File)
+		if err != nil {
+			return err
+		}
+		defer unlock()
+
 		reg, err := config.LoadRegistration(cfg.Runner.File)
 		if os.IsNotExist(err) {
 			logging.Error("registration file not found, please register the runner first")
 			return err
 		} else if err != nil {
 			return fmt.Errorf("failed to load registration file: %w", err)
-		}
-
-		// Guard against a second runner process sharing this runner file: two
-		// processes with the same identity are indistinguishable to Gitea and
-		// end up cancelling each other's jobs.
-		releaseLock, err := lock.TryLock(cfg.Runner.File)
-		switch {
-		case errors.Is(err, lock.ErrLocked):
-			logging.Errorf("another gitea-runner process is already using %q; each runner process needs its own runner file (runner.file)", cfg.Runner.File)
-			return err
-		case err != nil:
-			// Best-effort guard: if the lock file can't be created (e.g. a
-			// read-only runner-file mount), warn and start anyway rather than
-			// refusing to run.
-			logging.Warnf("could not lock runner file %q, continuing without the single-process guard: %v", cfg.Runner.File, err)
-		default:
-			// Held until shutdown finishes: the draining runner still owns this
-			// identity on the server, so releasing early would let a restart
-			// reintroduce the duplicate-identity job cancellations.
-			defer func() { _ = releaseLock() }()
 		}
 
 		shutdownTelemetry, err := telemetry.Setup(ctx, reg.UUID, reg.Name, metrics.Registry)
@@ -103,8 +88,7 @@ func runDaemon(ctx context.Context, daemArgs *daemonArgs, configFile *string) fu
 			logging.Warn("no labels configured, runner may not be able to pick up jobs")
 		}
 
-		// Before the first Docker API call: the standard library resolves the proxy
-		// environment once. Ungated because host labels still reach the daemon.
+		// Host jobs can also use Docker
 		if dockerSocketPath, err := getDockerSocketPath(cfg.Container.DockerHost); err == nil {
 			run.BypassProxyForDockerHost(dockerSocketPath)
 		} else {
@@ -112,60 +96,22 @@ func runDaemon(ctx context.Context, daemArgs *daemonArgs, configFile *string) fu
 		}
 
 		if ls.RequireDocker() || cfg.Container.RequireDocker {
-			// Wait for dockerd be ready
-			if timeout := cfg.Container.DockerTimeout; timeout > 0 {
-				tctx, cancel := context.WithTimeout(ctx, timeout)
-				defer cancel()
-				keepRunning := true
-				for keepRunning {
-					dockerSocketPath, err := getDockerSocketPath(cfg.Container.DockerHost)
-					if err != nil {
-						logging.Errorf("Failed to get socket path: %s", err.Error())
-					} else if err = envcheck.CheckIfDockerRunning(tctx, dockerSocketPath); errors.Is(err, context.Canceled) {
-						logging.Infof("Docker wait timeout of %s expired", timeout.String())
-						break
-					} else if err != nil {
-						logging.Errorf("Docker connection failed: %s", err.Error())
-					} else {
-						logging.Infof("Docker is ready")
-						break
-					}
-					select {
-					case <-time.After(time.Second):
-					case <-tctx.Done():
-						logging.Infof("Docker wait timeout of %s expired", timeout.String())
-						keepRunning = false
-					}
-				}
-			}
-			// Require dockerd be ready
-			dockerSocketPath, err := getDockerSocketPath(cfg.Container.DockerHost)
+			dockerSocketPath, err := waitForDocker(ctx, cfg.Container.DockerHost, cfg.Container.DockerTimeout)
 			if err != nil {
 				return err
 			}
-			if err := envcheck.CheckIfDockerRunning(ctx, dockerSocketPath); err != nil {
-				return err
-			}
-			// if dockerSocketPath passes the check, override DOCKER_HOST with dockerSocketPath
 			os.Setenv("DOCKER_HOST", dockerSocketPath)
 			run.WarnIfDaemonHasNoProxy(ctx)
-			// empty cfg.Container.DockerHost means runner need to find an available docker host automatically
-			// and assign the path to cfg.Container.DockerHost
 			if cfg.Container.DockerHost == "" {
 				cfg.Container.DockerHost = dockerSocketPath
 			}
-			// check the scheme, if the scheme is not npipe or unix
-			// set cfg.Container.DockerHost to "-" because it can't be mounted to the job container
-			if protoIndex := strings.Index(cfg.Container.DockerHost, "://"); protoIndex != -1 {
-				scheme := cfg.Container.DockerHost[:protoIndex]
-				if !strings.EqualFold(scheme, "npipe") && !strings.EqualFold(scheme, "unix") {
-					cfg.Container.DockerHost = "-"
-				}
+			if scheme, _, ok := strings.Cut(cfg.Container.DockerHost, "://"); ok && !strings.EqualFold(scheme, "npipe") && !strings.EqualFold(scheme, "unix") {
+				cfg.Container.DockerHost = "-"
 			}
 		}
 
-		if labelStrings := ls.ToStrings(); !slices.Equal(reg.Labels, labelStrings) {
-			reg.Labels = labelStrings
+		if !ls.Equal(reg.Labels) {
+			reg.Labels = ls.ToStrings()
 			if err := config.SaveRegistration(cfg.Runner.File, reg); err != nil {
 				return fmt.Errorf("failed to save runner config: %w", err)
 			}
@@ -185,7 +131,7 @@ func runDaemon(ctx context.Context, daemArgs *daemonArgs, configFile *string) fu
 			has := func(scheme string) bool {
 				return slices.ContainsFunc(ls, func(label *labels.Label) bool { return label.Schema == scheme })
 			}
-			actrunner.PrefetchNode(filepath.FromSlash(cfg.Host.WorkdirParent), cfg.Runner.NodeVersion, has(labels.SchemeHost), has(labels.SchemeDocker), has(labels.SchemeKubernetes))
+			actrunner.PrefetchNode(cfg.Host.WorkdirParent, cfg.Runner.NodeVersion, has(labels.SchemeHost), has(labels.SchemeDocker), has(labels.SchemeKubernetes))
 		}
 		runner := run.NewRunner(cfg, reg, cli)
 		defer func() {
@@ -370,6 +316,35 @@ func shouldRetryDeclare(err error) bool {
 		return false
 	default:
 		return !client.IsRegistrationRejected(err)
+	}
+}
+
+func waitForDocker(ctx context.Context, host string, timeout time.Duration) (string, error) {
+	if timeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, timeout)
+		defer cancel()
+	}
+	for {
+		socket, err := getDockerSocketPath(host)
+		if err == nil {
+			err = envcheck.CheckIfDockerRunning(ctx, socket)
+		}
+		if err == nil {
+			return socket, nil
+		}
+		if timeout > 0 && ctx.Err() == nil {
+			logging.WithError(err).Warn("Waiting for Docker")
+			select {
+			case <-ctx.Done():
+			case <-time.After(time.Second):
+				continue
+			}
+		}
+		if errors.Is(ctx.Err(), context.Canceled) {
+			return "", ctx.Err()
+		}
+		return "", err
 	}
 }
 

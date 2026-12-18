@@ -65,7 +65,7 @@ func TestStepRun(t *testing.T) {
 	expectStepFileCommands(t, cm)
 	require.NoError(t, sr.main()(t.Context()))
 	name := "workflow/" + filepath.Base(sr.cmd[len(sr.cmd)-1])
-	cm.AssertCalled(t, "Copy", "/var/run/act", []*container.FileEntry{{Name: name, Mode: 0o755, Body: "\ncmd\n"}})
+	cm.AssertCalled(t, "Copy", "/var/run/act", []*container.FileEntry{{Name: name, Mode: 0o755, Body: "cmd"}})
 	cm.AssertCalled(t, "Exec", []string{"bash", "--noprofile", "--norc", "-e", "-o", "pipefail", "/var/run/act/" + name}, mock.Anything, "", "workdir")
 	assert.Empty(t, sr.env["GITHUB_ACTION_REPOSITORY"])
 	assert.Empty(t, sr.env["GITHUB_ACTION_REF"])
@@ -138,7 +138,7 @@ func TestStepRunShellParity(t *testing.T) {
 			shell:      "cmd",
 			wantExt:    ".cmd",
 			wantCmd:    []string{"cmd", "/D", "/E:ON", "/V:OFF", "/S", "/C", "CALL /var/run/act/workflow/1.cmd"},
-			wantScript: "@echo off\r\necho 你好，世界\r\n",
+			wantScript: "@echo off\r\necho 你好，世界",
 		},
 		{
 			name:        "Windows custom executable preserves backslashes and raw arguments",
@@ -192,6 +192,7 @@ func TestStepRunShellParity(t *testing.T) {
 		},
 		{
 			name:       "step env expressions",
+			run:        "#!/usr/bin/env python\nprint(1)\n",
 			shell:      "${{ env.SHELL }}",
 			workingDir: "${{ env.DIR }}",
 			env:        map[string]string{"SHELL": "python {0}", "DIR": "subdir"},
@@ -257,7 +258,7 @@ func TestStepRunShellParity(t *testing.T) {
 				test.wantExt = ".sh"
 			}
 			assert.Regexp(t, `^workflow/[0-9a-f-]{36}`+regexp.QuoteMeta(test.wantExt)+"$", name)
-			assert.Equal(t, cmp.Or(test.wantScript, "\necho hi\n"), script)
+			assert.Equal(t, cmp.Or(test.wantScript, test.run, "echo hi"), script)
 			for i, arg := range test.wantCmd {
 				test.wantCmd[i] = strings.ReplaceAll(arg, "workflow/1"+test.wantExt, name)
 			}

@@ -201,29 +201,37 @@ func TestExecCacheRepo(t *testing.T) {
 	require.Contains(t, filepath.ToSlash(execCacheRepo(t.Context(), clone)), filepath.Base(clone)+"/.git")
 }
 
-func TestRunExecListUsesJobEventAndAllPlans(t *testing.T) {
-	planner := &fakeWorkflowPlanner{
-		events: []string{"push", "pull_request"},
-		plans: map[string]*model.Plan{
-			"job:build":  listPlan("build", "Build", "push"),
-			"event:push": listPlan("test", "Test", "push"),
-			"all":        listPlan("lint", "Lint", "push"),
-		},
+func TestExecPlan(t *testing.T) {
+	push := workflowForList("Push", "push.yml", "push", "build", "Build")
+	pr := workflowForList("PR", "pr.yml", "pull_request", "test", "Test")
+	pr.Jobs["lint"] = &model.Job{Name: "Lint"}
+	both := model.CombineWorkflowPlanner(push, pr)
+	single := model.CombineWorkflowPlanner(pr)
+	for _, tc := range []struct {
+		planner model.WorkflowPlanner
+		args    executeArgs
+		event   string
+		jobs    []string
+	}{
+		{both, executeArgs{runList: true}, "", []string{"build", "test", "lint"}},
+		{both, executeArgs{runList: true, event: "push"}, "push", []string{"build"}},
+		{both, executeArgs{runList: true, autodetectEvent: true}, "pull_request", []string{"test", "lint"}},
+		{single, executeArgs{runList: true, event: "push", job: "test"}, "push", []string{"test"}},
+		{model.CombineWorkflowPlanner(), executeArgs{runList: true, autodetectEvent: true}, "", nil},
+		{single, executeArgs{}, "pull_request", []string{"test", "lint"}},
+		{both, executeArgs{}, "push", []string{"build"}},
+	} {
+		plan, event, err := tc.args.plan(tc.planner)
+		require.NoError(t, err)
+		require.Equal(t, tc.event, event)
+		var jobs []string
+		for _, stage := range plan.Stages {
+			for _, job := range stage.Runs {
+				jobs = append(jobs, job.JobID)
+			}
+		}
+		require.ElementsMatch(t, tc.jobs, jobs)
 	}
-
-	var out bytes.Buffer
-	require.NoError(t, runExecList(&out, planner, &executeArgs{job: "build"}))
-	require.NoError(t, runExecList(&out, planner, &executeArgs{event: "push"}))
-	require.NoError(t, runExecList(&out, planner, &executeArgs{autodetectEvent: true}))
-	require.NoError(t, runExecList(&out, planner, &executeArgs{}))
-	emptyPlanner, err := model.NewWorkflowPlanner(t.TempDir(), false)
-	require.NoError(t, err)
-	require.NoError(t, runExecList(&out, emptyPlanner, &executeArgs{autodetectEvent: true}))
-
-	require.Contains(t, out.String(), "Build")
-	require.Contains(t, out.String(), "Test")
-	require.Contains(t, out.String(), "Lint")
-	require.Equal(t, []string{"job:build", "event:push", "event:push", "all"}, planner.calls)
 }
 
 func TestPrintListReportsDuplicateJobIDs(t *testing.T) {
@@ -237,12 +245,12 @@ func TestPrintListReportsDuplicateJobIDs(t *testing.T) {
 	}}}
 
 	var out bytes.Buffer
-	printList(&out, plan)
+	require.NoError(t, printList(&out, plan))
 
 	require.Contains(t, out.String(), "Workflow file")
 	require.Contains(t, out.String(), "Build A")
 	require.Contains(t, out.String(), "Build B")
-	require.Contains(t, out.String(), "Detected multiple jobs with the same job name")
+	require.Contains(t, out.String(), "pull_request\n\nDetected multiple jobs with the same job ID")
 	plan.Stages = append(plan.Stages, plan.Stages[0])
 	require.Equal(t, []*model.Workflow{workflowA, workflowB}, planWorkflows(plan))
 }
@@ -282,36 +290,6 @@ func TestLoadExecCmdDefinesExpectedFlags(t *testing.T) {
 	require.Equal(t, "exec", cmd.Use)
 	require.NoError(t, cmd.Args(cmd, strings.Split("a b c", " ")))
 	require.Error(t, cmd.Args(cmd, strings.Fields(strings.Repeat("arg ", 21))))
-}
-
-type fakeWorkflowPlanner struct {
-	events []string
-	plans  map[string]*model.Plan
-	calls  []string
-}
-
-func (p *fakeWorkflowPlanner) PlanEvent(eventName string) (*model.Plan, error) {
-	p.calls = append(p.calls, "event:"+eventName)
-	return p.plans["event:"+eventName], nil
-}
-
-func (p *fakeWorkflowPlanner) PlanJob(jobName string) (*model.Plan, error) {
-	p.calls = append(p.calls, "job:"+jobName)
-	return p.plans["job:"+jobName], nil
-}
-
-func (p *fakeWorkflowPlanner) PlanAll() (*model.Plan, error) {
-	p.calls = append(p.calls, "all")
-	return p.plans["all"], nil
-}
-
-func (p *fakeWorkflowPlanner) GetEvents() []string {
-	return p.events
-}
-
-func listPlan(jobID, jobName, event string) *model.Plan {
-	workflow := workflowForList("Workflow "+jobID, jobID+".yml", event, jobID, jobName)
-	return &model.Plan{Stages: []*model.Stage{{Runs: []*model.Run{{Workflow: workflow, JobID: jobID}}}}}
 }
 
 func workflowForList(name, file, event, jobID, jobName string) *model.Workflow {

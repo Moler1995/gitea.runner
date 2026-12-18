@@ -29,7 +29,6 @@ type ActionRun struct {
 	ID         int64  `json:"id"`
 	Status     string `json:"status"`
 	Conclusion string `json:"conclusion"`
-	Event      string `json:"event"`
 }
 
 type ActionJob struct {
@@ -165,41 +164,31 @@ func (a *GiteaAPI) Runners(ctx context.Context, repo string) ([]ActionRunner, er
 
 func (a *GiteaAPI) JobLogs(ctx context.Context, repo string, jobID int64) (string, error) {
 	url := fmt.Sprintf("/api/v1/repos/%s/%s/actions/jobs/%d/logs", giteaAdminUser, repo, jobID)
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, a.baseURL+url, nil)
-	if err != nil {
-		return "", err
-	}
-	req.Header.Set("Authorization", "token "+a.token)
-
-	resp, err := http.DefaultClient.Do(req)
-	if err != nil {
-		return "", err
-	}
-	defer resp.Body.Close()
-
-	body, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return "", err
-	}
-	if resp.StatusCode >= 300 {
-		return "", statusError{method: http.MethodGet, path: url, code: resp.StatusCode, body: string(body)}
-	}
-	return string(body), nil
+	body, err := a.do(ctx, http.MethodGet, url, nil)
+	return string(body), err
 }
 
 func (a *GiteaAPI) doJSON(ctx context.Context, method, path string, reqBody, respBody any) error {
+	body, err := a.do(ctx, method, path, reqBody)
+	if err != nil || respBody == nil || len(body) == 0 {
+		return err
+	}
+	return json.Unmarshal(body, respBody)
+}
+
+func (a *GiteaAPI) do(ctx context.Context, method, path string, reqBody any) ([]byte, error) {
 	var bodyReader io.Reader
 	if reqBody != nil {
 		encoded, err := json.Marshal(reqBody)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		bodyReader = bytes.NewReader(encoded)
 	}
 
 	req, err := http.NewRequestWithContext(ctx, method, a.baseURL+path, bodyReader)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	req.Header.Set("Authorization", "token "+a.token)
 	if reqBody != nil {
@@ -208,21 +197,18 @@ func (a *GiteaAPI) doJSON(ctx context.Context, method, path string, reqBody, res
 
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer resp.Body.Close()
 
 	body, err := io.ReadAll(resp.Body)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if resp.StatusCode >= 300 {
-		return statusError{method: method, path: path, code: resp.StatusCode, body: string(body)}
+		return nil, statusError{method: method, path: path, code: resp.StatusCode, body: string(body)}
 	}
-	if respBody != nil && len(body) > 0 {
-		return json.Unmarshal(body, respBody)
-	}
-	return nil
+	return body, nil
 }
 
 type statusError struct {

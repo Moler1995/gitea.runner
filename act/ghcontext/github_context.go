@@ -61,7 +61,9 @@ func SetRef(ctx context.Context, ghc *model.GithubContext, repoPath string) {
 		if number == nil {
 			number = model.NestedMapLookup(ghc.Event, "pull_request", "number")
 		}
-		ghc.Ref = fmt.Sprintf("refs/pull/%.0f/merge", number)
+		if id, ok := number.(float64); ok {
+			ghc.Ref = fmt.Sprintf("refs/pull/%.0f/merge", id)
+		}
 		if ghc.EventName == "pull_request" && ghc.Event["action"] == "closed" && model.NestedMapLookup(ghc.Event, "pull_request", "merged") == true {
 			ghc.Ref = "refs/heads/" + ghc.BaseRef
 		}
@@ -97,6 +99,9 @@ func SetRef(ctx context.Context, ghc *model.GithubContext, repoPath string) {
 			ghc.Ref = ref
 		}
 
+		if ghc.Event == nil {
+			ghc.Event = make(map[string]any)
+		}
 		repository, exists := ghc.Event["repository"]
 		if !exists {
 			repository = map[string]any{}

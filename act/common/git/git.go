@@ -51,9 +51,6 @@ var (
 // AcquireCloneLock serializes access to dir across runner processes, or within this one where no lock file can be created. Readers of dir must hold it too.
 func AcquireCloneLock(ctx context.Context, dir string) (func(), error) {
 	dir = filepath.Clean(dir)
-	if runtime.GOOS == "plan9" {
-		return cloneLocks.LockContext(ctx, dir)
-	}
 	if err := os.MkdirAll(filepath.Dir(dir), 0o755); err != nil {
 		return nil, err
 	}

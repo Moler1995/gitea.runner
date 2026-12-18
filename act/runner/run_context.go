@@ -385,9 +385,6 @@ func splitVolumes(specs []string) ([]string, map[string]string, map[string]bool)
 
 // Returns the container's binds, mounts and bound task workspace, resolving paths as appropriate
 func (rc *RunContext) GetBindsAndMounts(ctx context.Context) ([]string, map[string]string, string) {
-	name := rc.jobContainerName()
-	ext := container.LinuxContainerEnvironmentExtensions{}
-
 	// the runner's own mounts below yield to the targets the job claims
 	binds, mounts, claimed := rc.mountVolumes(ctx, rc.validVolumes(), rc.containerSpec.Volumes)
 
@@ -401,7 +398,11 @@ func (rc *RunContext) GetBindsAndMounts(ctx context.Context) ([]string, map[stri
 	}
 	if hostEnv, ok := rc.JobContainer.(*container.HostEnvironment); ok {
 		binds = append(binds, hostEnv.HostPath(hostEnv.Path)+":"+hostEnv.Path, hostEnv.GetActPath()+":"+hostEnv.GetActPath())
+		return binds, mounts, ""
 	}
+
+	name := rc.jobContainerName()
+	ext := container.LinuxContainerEnvironmentExtensions{}
 	mounts[name+"-env"] = ext.GetActPath() // runner-internal, never overridable
 
 	taskWorkspace := ""
@@ -433,7 +434,6 @@ func (rc *RunContext) GetBindsAndMounts(ctx context.Context) ([]string, map[stri
 
 func (rc *RunContext) startHostEnvironment() common.Executor {
 	return func(ctx context.Context) error {
-		logWriter := rc.commandLogWriter(ctx)
 		cacheDir := rc.ActionCacheDir()
 		randBytes := make([]byte, 8)
 		_, _ = rand.Read(randBytes)
@@ -471,7 +471,7 @@ func (rc *RunContext) startHostEnvironment() common.Executor {
 			ActPath:     actPath,
 			Root:        miscpath,
 			TrackingID:  rc.runnerTrackingID(),
-			StdOut:      logWriter,
+			StdOut:      rc.commandLogWriter(ctx),
 			AllocatePTY: rc.Config.AllocatePTY,
 		}
 		rc.JobContainer = hostEnv
@@ -572,15 +572,15 @@ func (rc *RunContext) startKubernetesPod() common.Executor {
 			rc.serviceContainers = append(rc.serviceContainers, &serviceContainer{name: serviceID, image: input.Image, container: pod.ServiceContainer(serviceID, input)})
 		}
 
-		logWriter := rc.commandLogWriter(ctx)
+		stdout, stderr := rc.commandLogWriters(ctx)
 		rc.JobContainer = pod.JobContainer(&container.NewContainerInput{
 			Entrypoint: []string{"tail", "-f", "/dev/null"},
 			WorkingDir: (&container.LinuxContainerEnvironmentExtensions{}).ToContainerPath(rc.Config.Workdir),
 			Image:      rc.platformImage,
 			Name:       rc.jobContainerName(),
 			Env:        []string{"LANG=C.UTF-8"},
-			Stdout:     logWriter,
-			Stderr:     logWriter,
+			Stdout:     stdout,
+			Stderr:     stderr,
 		})
 		rc.cleanUpJobContainer = func(ctx context.Context) error {
 			rc.printServiceLogs(ctx)
@@ -626,7 +626,7 @@ func (rc *RunContext) startJobContainer() common.Executor {
 	return func(ctx context.Context) error {
 		rc.deferVolumeCleanup, _ = ctx.Value(jobVolumeCleanupKey{}).(func(common.Executor))
 		image := rc.platformImage
-		logWriter := rc.commandLogWriter(ctx)
+		stdout, stderr := rc.commandLogWriters(ctx)
 
 		username, password, err := registryCredentials(rc.containerSpec.Credentials, "container.")
 		if err != nil {
@@ -673,8 +673,8 @@ func (rc *RunContext) startJobContainer() common.Executor {
 			NetworkMode:     networkName,
 			ExposedPorts:    exposedPorts,
 			PortBindings:    portBindings,
-			Stdout:          logWriter,
-			Stderr:          logWriter,
+			Stdout:          stdout,
+			Stderr:          stderr,
 			Privileged:      rc.Config.Privileged,
 			UsernsMode:      rc.Config.UsernsMode,
 			Platform:        rc.Config.ContainerArchitecture,
@@ -773,7 +773,7 @@ func (rc *RunContext) jobServices(ctx context.Context, networkName string) (map[
 			return nil, fmt.Errorf("failed to parse service %s ports: %w", serviceID, err)
 		}
 
-		serviceLog := common.NewLineWriter(rc.serviceCommandHandler(ctx), rawLogLine(ctx))
+		stdout, stderr := common.NewLineWriters(rc.serviceCommandHandler(ctx), rawLogLine(ctx))
 		inputs[serviceID] = &container.NewContainerInput{
 			Name:            createContainerName(rc.jobContainerName(), serviceID),
 			Image:           spec.Image,
@@ -784,8 +784,8 @@ func (rc *RunContext) jobServices(ctx context.Context, networkName string) (map[
 			Env:             envs,
 			Mounts:          serviceMounts,
 			Binds:           serviceBinds,
-			Stdout:          serviceLog,
-			Stderr:          serviceLog,
+			Stdout:          stdout,
+			Stderr:          stderr,
 			Privileged:      rc.Config.Privileged,
 			UsernsMode:      rc.Config.UsernsMode,
 			Platform:        rc.Config.ContainerArchitecture,
@@ -806,12 +806,17 @@ func (rc *RunContext) commandLogWriter(ctx context.Context) io.Writer {
 	return common.NewLineWriter(rc.commandHandler(ctx), rawLogLine(ctx))
 }
 
+func (rc *RunContext) commandLogWriters(ctx context.Context) (stdout, stderr io.Writer) {
+	return common.NewLineWriters(rc.commandHandler(ctx), rawLogLine(ctx))
+}
+
 // withCommandLogWriter runs executor with a command handler of its own on the job environment's output.
 func (rc *RunContext) withCommandLogWriter(ctx context.Context, executor common.Executor) error {
-	logWriter := rc.commandLogWriter(ctx)
-	oldout, olderr := rc.JobContainer.ReplaceLogWriter(logWriter, logWriter)
+	stdout, stderr := rc.commandLogWriters(ctx)
+	oldout, olderr := rc.JobContainer.ReplaceLogWriter(stdout, stderr)
 	defer rc.JobContainer.ReplaceLogWriter(oldout, olderr)
-	defer common.FlushWriter(logWriter) // the last line of output may lack its newline
+	defer common.FlushWriter(stderr)
+	defer common.FlushWriter(stdout)
 	return executor(ctx)
 }
 

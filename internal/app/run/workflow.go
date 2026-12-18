@@ -6,46 +6,42 @@ package run
 import (
 	"bytes"
 	"fmt"
+	"maps"
 	"slices"
-	"strings"
 
 	"gitea.dev/actionslib/pkg/model"
 	runnerv1 "gitea.dev/actionslib/runner/v1"
 	"go.yaml.in/yaml/v4"
 )
 
-func generateWorkflow(task *runnerv1.Task) (*model.Workflow, string, error) {
+func planTask(task *runnerv1.Task) (*model.Plan, error) {
 	workflow, err := model.ReadWorkflowPayload(bytes.NewReader(task.WorkflowPayload))
 	if err != nil {
-		return nil, "", err
+		return nil, err
 	}
 
 	jobIDs := workflow.GetJobIDs()
 	if len(jobIDs) != 1 {
-		return nil, "", fmt.Errorf("multiple jobs found: %v", jobIDs)
+		return nil, fmt.Errorf("multiple jobs found: %v", jobIDs)
 	}
-	jobID := jobIDs[0]
-	if workflow.Jobs[jobID] == nil {
-		return nil, "", fmt.Errorf("job %q has no body", jobID)
+	run := &model.Run{Workflow: workflow, JobID: jobIDs[0]}
+	job := run.Job()
+	if job == nil {
+		return nil, fmt.Errorf("job %q has no body", run.JobID)
 	}
 
-	rawNeeds := yaml.Node{
-		Kind:    yaml.SequenceNode,
-		Content: make([]*yaml.Node, 0, len(task.Needs)),
-	}
-	for id, need := range task.Needs {
+	job.RawNeeds = yaml.Node{Kind: yaml.SequenceNode}
+	for _, id := range slices.Sorted(maps.Keys(task.Needs)) {
+		if id == run.JobID {
+			return nil, fmt.Errorf("unable to build dependency graph for %s (%s)", workflow.Name, workflow.File)
+		}
+		need := task.Needs[id]
 		workflow.Jobs[id] = &model.Job{
 			Outputs: need.Outputs,
 			Result:  need.Result.Conclusion(),
 		}
-		rawNeeds.Content = append(rawNeeds.Content, &yaml.Node{
-			Kind:  yaml.ScalarNode,
-			Value: id,
-		})
+		job.RawNeeds.Content = append(job.RawNeeds.Content, &yaml.Node{Kind: yaml.ScalarNode, Value: id})
 	}
-	slices.SortFunc(rawNeeds.Content, func(left, right *yaml.Node) int { return strings.Compare(left.Value, right.Value) })
 
-	workflow.Jobs[jobID].RawNeeds = rawNeeds
-
-	return workflow, jobID, nil
+	return &model.Plan{Stages: []*model.Stage{{Runs: []*model.Run{run}}}}, nil
 }

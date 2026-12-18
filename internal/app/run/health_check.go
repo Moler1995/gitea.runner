@@ -15,7 +15,6 @@ import (
 	"time"
 
 	"gitea.com/gitea/runner/act/common"
-	"gitea.com/gitea/runner/internal/pkg/process"
 )
 
 func (r *Runner) checkConfiguredHealth(ctx context.Context) (bool, string) {
@@ -60,26 +59,19 @@ func executeHealthCheck(ctx context.Context, script string, timeout time.Duratio
 	checkCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	cmd := scriptCommand(checkCtx, script)
-	cmd.Env = envListFromMap(env)
-	writer := common.NewLineWriter(func(line string) bool {
+	cmd.Stdout = common.NewLineWriter(func(line string) bool {
 		line = strings.TrimRight(line, "\r\n")
 		if line != "" {
 			common.Logger(ctx).Infof("health check: %s", line)
 		}
 		return true
 	})
-	cmd.Stdout = writer
-	cmd.Stderr = writer
+	cmd.Stderr = cmd.Stdout
 
-	treeKill := process.NewTreeKill(cmd)
-	if err := cmd.Start(); err != nil {
+	err := runScript(cmd, env, nil)
+	if cmd.Process == nil {
 		return fmt.Errorf("start: %w", err)
 	}
-	if killer, err := treeKill.Capture(cmd.Process); err == nil {
-		defer killer.Close()
-	}
-	err := cmd.Wait()
-	common.FlushWriter(writer)
 	if errors.Is(checkCtx.Err(), context.DeadlineExceeded) {
 		return fmt.Errorf("timed out after %s", timeout)
 	}

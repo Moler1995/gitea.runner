@@ -236,7 +236,7 @@ func StartHandler(opts Options) (*Handler, error) {
 	h.registerV2Routes(router)
 	router.HandleFunc(artifactServicePath, h.forwardOrNotFound)
 
-	h.gcCache()
+	h.Cleanup()
 
 	if err := h.serve(opts.Port, router); err != nil {
 		return nil, err
@@ -938,7 +938,7 @@ func (h *Handler) bearerAuth(handler http.HandlerFunc) http.HandlerFunc {
 		}
 		ctx := context.WithValue(r.Context(), credKey{}, cred)
 		handler(w, r.WithContext(ctx))
-		go h.gcCache()
+		go h.Cleanup()
 	}
 }
 
@@ -1005,7 +1005,7 @@ func (h *Handler) signedAuth(purpose string, handler http.HandlerFunc) http.Hand
 			return
 		}
 		handler(w, r)
-		go h.gcCache()
+		go h.Cleanup()
 	}
 }
 
@@ -1194,7 +1194,7 @@ func (h *Handler) insertCache(db *cacheDB, cache *Cache) error {
 	})
 }
 
-// touchCache stamps UsedAt so gcCache does not reap an entry mid-upload. With requireIncomplete
+// touchCache stamps UsedAt so Cleanup does not reap an entry mid-upload. With requireIncomplete
 // it also refuses an entry that is already complete, which is what the v2 blob route needs: its
 // upload URL outlives the finalize call, and overwriting a finished entry would leave the blob
 // other jobs restore no longer matching its recorded size.
@@ -1262,8 +1262,8 @@ func (p Policy) withDefaults() Policy {
 	return p
 }
 
-func (h *Handler) gcCache() {
-	if !h.gcing.CompareAndSwap(false, true) {
+func (h *Handler) Cleanup() {
+	if h == nil || h.storage == nil || !h.gcing.CompareAndSwap(false, true) {
 		return
 	}
 	defer h.gcing.Store(false)

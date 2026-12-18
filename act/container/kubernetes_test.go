@@ -23,6 +23,8 @@ import (
 	"testing"
 	"time"
 
+	"gitea.com/gitea/runner/act/common"
+
 	"github.com/coder/websocket"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -225,8 +227,15 @@ func TestKubernetesPodRunsJobThroughAPI(t *testing.T) {
 	}}
 	pod, err := NewKubernetesPod(options)
 	require.NoError(t, err)
-	var jobLog, serviceLog bytes.Buffer
-	job := pod.JobContainer(&NewContainerInput{Name: "Job-Name", Image: "node", WorkingDir: workdir, Stdout: &jobLog, Stderr: &jobLog})
+	var jobLog []string
+	stdout, stderr := common.NewLineWriters(func(line string) bool {
+		jobLog = append(jobLog, line)
+		return true
+	})
+	job := pod.JobContainer(&NewContainerInput{
+		Name: "Job-Name", Image: "node", WorkingDir: workdir, Stdout: stdout, Stderr: stderr,
+	})
+	var serviceLog bytes.Buffer
 	service := pod.ServiceContainer("My_DB", &NewContainerInput{
 		Image:           "postgres",
 		Cmd:             []string{"postgres", "-D", "$(PGDATA)"},
@@ -283,9 +292,10 @@ func TestKubernetesPodRunsJobThroughAPI(t *testing.T) {
 	require.NoError(t, job.Exec([]string{"printenv", "INPUT_WHO-TO-GREET"}, stepEnv, "", "")(ctx))
 	require.NoError(t, job.Exec([]string{"printenv", "UID"}, stepEnv, "", "")(ctx))
 	require.NoError(t, job.Exec([]string{"pwd", "-P"}, nil, "", workdir)(ctx))
-	assert.Equal(t, "hunter2\nit's\nme\n5\n"+workdir+"\n", jobLog.String())
-	assert.Equal(t, ExitCodeError(3), job.Exec([]string{"sh", "-c", "echo failing >&2; exit 3"}, nil, "", "")(ctx))
-	assert.Contains(t, jobLog.String(), "failing\n")
+	assert.Equal(t, []string{"hunter2\n", "it's\n", "me\n", "5\n", workdir + "\n"}, jobLog)
+	jobLog = nil
+	assert.Equal(t, ExitCodeError(3), job.Exec([]string{"sh", "-c", "printf progress; echo failing >&2; exit 3"}, nil, "", "")(ctx))
+	assert.Equal(t, []string{"failing\n", "progress"}, jobLog)
 	for _, query := range cluster.requests["exec"] {
 		assert.NotContains(t, query, "hunter2")
 	}

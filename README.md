@@ -145,7 +145,7 @@ The override variables of earlier releases, such as `GITEA_RUNNER_CAPACITY`, are
 
 ### Labels
 
-Labels decide which jobs a runner accepts and how it runs them. A job's `runs-on` is matched against the label names, and the first match picks where it runs.
+Labels decide which jobs a runner accepts and how it runs them. The runner uses the first exact label match in `runs-on`, falling back to the first case-insensitive match.
 
 A label is written as `<name>[:<schema>[:<args>]]`, with one of these schemas:
 
@@ -159,7 +159,7 @@ With these labels, `runs-on: ubuntu-latest` runs in a container and `runs-on: ma
 ubuntu-latest:docker://docker.gitea.com/runner-images:ubuntu-latest,macos:host
 ```
 
-[gitea/runner-images](https://gitea.com/gitea/runner-images) has suitable images. Jobs matching no label run in `runner.default_image`, or on the host when docker is unavailable.
+[gitea/runner-images](https://gitea.com/gitea/runner-images) has suitable images. Jobs matching no label use `runner.default_image` on Docker or Kubernetes, or run on the host if neither is available.
 
 Host jobs still need a Docker daemon for Docker actions and `docker://` steps. Windows hosts do not support those, as on GitHub. A step's background processes end with the job unless it opts out, see [host mode](docs/host-mode.md).
 

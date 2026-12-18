@@ -94,7 +94,7 @@ type Runner struct {
 	NodeVersion           string              `yaml:"node_version"`             // NodeVersion is the Node.js version that runs actions, downloaded and cached: "pinned" (default) by the runner release, "latest" resolved at runtime, or an exact "major.minor.patch".
 	PatchActions          *bool               `yaml:"patch_actions"`            // PatchActions applies compatibility patches to the actions a job runs, so actions written for GitHub work against Gitea, see act/runner/patch_actions.go. It is a pointer to distinguish between false and not set; if not set, it defaults to true. Set it to false to run every action exactly as published, at the price of the artifact actions refusing.
 	AllocatePTY           bool                `yaml:"allocate_pty"`             // AllocatePTY allocates a pseudo-TTY for each step's process. Default is false, matching GitHub's actions/runner. Enable only for jobs that need an interactive terminal; tools like docker build emit redrawing progress frames into the captured log when a TTY is present. Applies to both host and docker backends.
-	DefaultImage          string              `yaml:"default_image"`            // DefaultImage is the image a job runs in when its runs-on matches none of the runner's labels. A runner without docker runs such a job on the host instead.
+	DefaultImage          string              `yaml:"default_image"`            // DefaultImage is the image a job runs in when its runs-on matches none of the runner's labels. A runner with neither Docker nor Kubernetes runs it on the host.
 	ToolCacheMode         string              `yaml:"tool_cache_mode"`          // ToolCacheMode is what the runner mounts at RUNNER_TOOL_CACHE on both backends: ToolCacheModeNone or ToolCacheModeShared.
 	PostTaskScript        string              `yaml:"post_task_script"`         // PostTaskScript is the path to an executable script run on the host after each task's cleanup completes. Empty disables the hook. On Windows use .exe/.bat/.cmd; PowerShell (.ps1) is not supported yet as the configured path.
 	PostTaskScriptTimeout time.Duration       `yaml:"post_task_script_timeout"` // PostTaskScriptTimeout caps how long the post-task script may run. Default is 5m when post_task_script is set.
@@ -388,13 +388,6 @@ func LoadDefault(file string) (*Config, error) {
 		return nil, err
 	}
 	if *cfg.Cache.Enabled {
-		if cfg.Cache.Dir == "" {
-			home, err := os.UserHomeDir()
-			if err != nil {
-				return nil, fmt.Errorf("cache.dir is unset and the user home directory could not be determined: %w", err)
-			}
-			cfg.Cache.Dir = filepath.Join(home, ".cache", "actcache")
-		}
 		if cfg.Cache.ExternalServer != "" && cfg.Cache.ExternalSecret == "" {
 			return nil, errors.New("cache.external_server is set but no shared secret is configured; set cache.external_secret (or cache.external_secret_file) to the same value used by the gitea-runner cache-server")
 		}
@@ -441,6 +434,11 @@ func LoadDefault(file string) (*Config, error) {
 		}
 		cfg.Host.WorkdirParent = filepath.Join(home, ".cache", "act")
 	}
+	hostParent, err := filepath.Abs(cfg.Host.WorkdirParent)
+	if err != nil {
+		return nil, fmt.Errorf("resolve host.workdir_parent: %w", err)
+	}
+	cfg.Host.WorkdirParent = hostParent
 	if cfg.Runner.FetchTimeout <= 0 {
 		cfg.Runner.FetchTimeout = 5 * time.Second
 	}

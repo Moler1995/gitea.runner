@@ -344,6 +344,10 @@ func TestIsContinueOnError(t *testing.T) {
 		{name: "explicit false", expression: "false"},
 		{name: "expression true", expression: "${{ 'test' == 'test' }}", want: true},
 		{name: "expression false", expression: "${{ 'test' != 'test' }}"},
+		{name: "string false", expression: "${{ 'false' }}"},
+		{name: "string true", expression: "${{ 'TrUe' }}", want: true},
+		{name: "bare expression", expression: "'yes' == 'yes'", want: true},
+		{name: "number", expression: "${{ 1 }}", want: true},
 		{name: "step inputs are unavailable", expression: "${{ inputs.forged }}", env: map[string]string{"INPUT_FORGED": "true"}},
 		{name: "invalid expression", expression: "${{ 'test' != test }}", wantError: true},
 	} {
@@ -515,6 +519,21 @@ func TestRunStepExecutorParity(t *testing.T) {
 		summary, err := os.ReadFile(step.env["GITHUB_STEP_SUMMARY"])
 		require.NoError(t, err)
 		assert.Equal(t, "report", string(summary))
+	})
+
+	t.Run("post keeps main outputs and saves state", func(t *testing.T) {
+		step := newStep(t, &model.Step{ID: "release"})
+		rc := step.RunContext
+		rc.StepResults["release"] = &model.StepResult{Outputs: map[string]string{"tag": "main"}}
+		post := runStepExecutor(step, stepStagePost, func(context.Context) error {
+			_, err := io.WriteString(rc.JobContainer.(*container.HostEnvironment).StdOut, "::set-output name=extra::post\n")
+			require.NoError(t, err)
+			require.NoError(t, os.WriteFile(step.env["GITHUB_OUTPUT"], []byte("tag=post\n"), 0o600))
+			return os.WriteFile(step.env["GITHUB_STATE"], []byte("saved=post\n"), 0o600)
+		})
+		require.NoError(t, rc.runStepPhase(t.Context(), step.Step, stepPhase{stage: stepStagePost}, post))
+		assert.Equal(t, map[string]string{"tag": "main", "extra": "post"}, rc.StepResults["release"].Outputs)
+		assert.Equal(t, "post", rc.IntraActionState["release"]["saved"])
 	})
 
 	t.Run("a broken summary path still resets the command files", func(t *testing.T) {

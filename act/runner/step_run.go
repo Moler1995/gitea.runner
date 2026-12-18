@@ -293,7 +293,7 @@ func (sr *stepRun) setupShellCommand(ctx context.Context) (name, script string, 
 		name += ".py"
 	}
 
-	script = fmt.Sprintf("%s\n%s\n%s", runPrepend, script, runAppend)
+	script = strings.Join(slices.DeleteFunc([]string{runPrepend, script, runAppend}, func(part string) bool { return part == "" }), "\n")
 	switch shellCommand {
 	case "powershell":
 		script = "\ufeff" + script
