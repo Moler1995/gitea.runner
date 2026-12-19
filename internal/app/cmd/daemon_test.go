@@ -17,6 +17,7 @@ import (
 
 	"gitea.com/gitea/runner/act/common/logging"
 	"gitea.com/gitea/runner/internal/pkg/config"
+	"gitea.com/gitea/runner/internal/pkg/lock"
 
 	"connectrpc.com/connect/v2"
 	"connectrpc.com/connect/v2/connecthttp"
@@ -61,6 +62,31 @@ func TestGetDockerSocketPathUsesConfigAndEnvironment(t *testing.T) {
 	got, err = getDockerSocketPath("-")
 	require.NoError(t, err)
 	require.Equal(t, "unix:///tmp/docker.sock", got)
+}
+
+func TestWaitForDockerPingsOnce(t *testing.T) {
+	var pings atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(_writer http.ResponseWriter, _request *http.Request) {
+		pings.Add(1)
+	}))
+	defer server.Close()
+	host := "tcp://" + server.Listener.Addr().String()
+	t.Setenv("DOCKER_CERT_PATH", "")
+	t.Setenv("DOCKER_HOST", host)
+	for _, timeout := range []time.Duration{0, 30 * time.Second} {
+		got, err := waitForDocker(t.Context(), "", timeout)
+		require.NoError(t, err)
+		require.Equal(t, host, got)
+		require.Equal(t, int32(1), pings.Swap(0))
+	}
+}
+
+func TestDaemonLocksBeforeLoad(t *testing.T) {
+	t.Chdir(t.TempDir())
+	unlock, err := lockRunnerFile(".runner")
+	require.NoError(t, err)
+	defer unlock()
+	require.ErrorIs(t, runDaemon(t.Context(), &daemonArgs{}, new(string))(nil, nil), lock.ErrLocked)
 }
 
 func TestInitLoggingSetsLevelAndCaller(t *testing.T) {

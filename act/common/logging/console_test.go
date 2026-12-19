@@ -10,7 +10,6 @@ import (
 	"runtime"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -22,7 +21,7 @@ func consoleLine(t *testing.T, opts TextOptions, terminal, reportCaller bool, bu
 	c := newConsole(&out)
 	c.opts, c.terminal, c.reportCaller = opts, terminal, reportCaller
 	c.level.Set(slog.LevelDebug)
-	build(New(NewSlogHandler(&consoleHandler{c: c})))
+	build(New(&consoleHandler{c: c}))
 	return out.String()
 }
 
@@ -62,17 +61,23 @@ func TestConsoleColored(t *testing.T) {
 	assert.Equal(t, "level=info msg=x\n", plain)
 }
 
+type redacted string
+
+func (redacted) LogValue() slog.Value { return slog.StringValue("***") }
+
 func TestConsoleLevelAndOutput(t *testing.T) {
 	var out bytes.Buffer
 	c := newConsole(&out)
+	c.opts.DisableTimestamp = true
 	h := &consoleHandler{c: c}
-	assert.False(t, h.Enabled(t.Context(), slog.LevelDebug)) // info unless raised
+	assert.False(t, h.Enabled(t.Context(), LevelDebug))
 	c.level.Set(slog.LevelError)
-	assert.False(t, h.Enabled(t.Context(), slog.LevelWarn))
-	assert.True(t, h.Enabled(t.Context(), slog.LevelError))
+	assert.False(t, h.Enabled(t.Context(), LevelWarn))
+	assert.True(t, h.Enabled(t.Context(), LevelError))
 
-	rec := slog.NewRecord(time.Unix(0, 0), slog.LevelError, "m", 0)
-	rec.AddAttrs(slog.String("c", "3"))
-	require.NoError(t, h.WithAttrs([]slog.Attr{slog.Int("a", 1)}).Handle(t.Context(), rec))
-	assert.Contains(t, out.String(), "a=1 c=3")
+	handler := h.WithAttrs([]Attr{{Key: "a", Value: redacted("secret")}, {Key: "c", Value: 2}})
+	require.NoError(t, handler.Handle(t.Context(), Record{Level: LevelError, Attrs: []Attr{
+		{Key: "a", Value: slog.GroupValue()}, {Key: "c", Value: 3},
+	}}))
+	assert.Equal(t, "level=error a=\"***\" c=3\n", out.String())
 }

@@ -8,6 +8,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	goruntime "runtime"
 	"strings"
@@ -28,7 +29,7 @@ import (
 
 // runRegister registers a runner to the server
 func runRegister(ctx context.Context, regArgs *registerArgs, configFile *string) func(*cobra.Command, []string) error {
-	return func(cmd *cobra.Command, args []string) error {
+	return func(cmd *cobra.Command, _args []string) error {
 		logging.SetReportCaller(false)
 		isTerm := term.IsTerminal(int(os.Stdout.Fd()))
 		logging.SetTextFormat(logging.TextOptions{
@@ -46,12 +47,30 @@ func runRegister(ctx context.Context, regArgs *registerArgs, configFile *string)
 			logging.Warnf("Runner in user-mode.")
 		}
 
+		cfg, err := config.LoadDefault(*configFile)
+		if err != nil {
+			return fmt.Errorf("failed to load config: %w", err)
+		}
+		register := func() error {
+			reg, parsed, err := regArgs.registration(cfg, cmd.InOrStdin())
+			if err != nil || reg == nil {
+				return err
+			}
+			if !regArgs.NoInteractive {
+				logging.Infof("Registering runner, name=%s, instance=%s, labels=%v.", reg.Name, reg.Address, reg.Labels)
+			}
+			if err := doRegister(ctx, cfg, reg, parsed); err != nil {
+				return fmt.Errorf("failed to register runner: %w", err)
+			}
+			logging.Info("Runner registered successfully.")
+			return nil
+		}
 		if regArgs.NoInteractive {
-			return registerNoInteractive(ctx, *configFile, regArgs)
+			return register()
 		}
 
 		result := make(chan error, 1)
-		go func() { result <- registerInteractive(ctx, *configFile, regArgs) }()
+		go func() { result <- register() }()
 		select {
 		case err := <-result:
 			return err
@@ -72,19 +91,6 @@ type registerArgs struct {
 	Ephemeral     bool
 }
 
-type registerStage int8
-
-const (
-	StageUnknown              registerStage = -1
-	StageOverwriteLocalConfig registerStage = iota + 1
-	StageInputInstance
-	StageInputToken
-	StageInputRunnerName
-	StageInputLabels
-	StageWaitingForRegistration
-	StageExit
-)
-
 const registerTokenEnvVar = "GITEA_RUNNER_REGISTRATION_TOKEN"
 
 var defaultLabels = []string{
@@ -94,255 +100,141 @@ var defaultLabels = []string{
 	"ubuntu-22.04:docker://docker.gitea.com/runner-images:ubuntu-22.04",
 }
 
-type registerInputs struct {
-	InstanceAddr string
-	Token        string
-	RunnerName   string
-	Labels       []string
-	Ephemeral    bool
-}
-
-func (r *registerInputs) validate() error {
-	if r.InstanceAddr == "" {
-		return errors.New("instance address is empty")
-	}
-	if r.Token == "" {
-		return errors.New("token is empty")
-	}
-	return validateLabels(r.Labels)
-}
-
-func validateLabels(ls []string) error {
-	for _, label := range ls {
-		if _, err := labels.Parse(label); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func (r *registerInputs) stageValue(stage registerStage) string {
-	switch stage {
-	case StageInputInstance:
-		return r.InstanceAddr
-	case StageInputToken:
-		return r.Token
-	case StageInputRunnerName:
-		return r.RunnerName
-	case StageInputLabels:
-		return strings.Join(r.Labels, ",")
-	}
-	return ""
-}
-
-func (r *registerInputs) assignToNext(stage registerStage, value string, cfg *config.Config) registerStage {
-	if (stage == StageInputInstance || stage == StageInputToken) && value == "" {
-		return stage
-	}
-
-	// set hostname for runner name if empty
-	if stage == StageInputRunnerName && value == "" {
-		value, _ = os.Hostname()
-	}
-
-	switch stage {
-	case StageOverwriteLocalConfig:
-		if value == "Y" || value == "y" {
-			return StageInputInstance
-		}
-		return StageExit
-	case StageInputInstance:
-		r.InstanceAddr = value
-		return StageInputToken
-	case StageInputToken:
-		r.Token = value
-		return StageInputRunnerName
-	case StageInputRunnerName:
-		r.RunnerName = value
-		// if there are some labels configured in config file, skip input labels stage
-		if len(cfg.Runner.Labels) > 0 {
-			ls := make([]string, 0, len(cfg.Runner.Labels))
-			for _, l := range trimLabels(cfg.Runner.Labels) {
-				_, err := labels.Parse(l)
-				if err != nil {
-					logging.WithError(err).Warnf("ignored invalid label %q", l)
-					continue
-				}
-				ls = append(ls, l)
-			}
-			if len(ls) == 0 {
-				logging.Warn("no valid labels configured in config file, runner may not be able to pick up jobs")
-			}
-			r.Labels = ls
-			return StageWaitingForRegistration
-		}
-		return StageInputLabels
-	case StageInputLabels:
-		r.Labels = defaultLabels
-		if value != "" {
-			r.Labels = trimLabels(strings.Split(value, ","))
-		}
-
-		if validateLabels(r.Labels) != nil {
-			logging.Info("Invalid labels, please input again, leave blank to use the default labels (for example, ubuntu-latest:docker://docker.gitea.com/runner-images:ubuntu-latest)")
-			r.Labels = nil
-			return StageInputLabels
-		}
-		return StageWaitingForRegistration
-	}
-	return StageUnknown
-}
-
-func initInputs(regArgs *registerArgs) (*registerInputs, error) {
-	var token string
-	switch {
-	case regArgs.TokenFile != "":
-		tokenBytes, err := os.ReadFile(regArgs.TokenFile)
+func (args *registerArgs) registration(cfg *config.Config, input io.Reader) (*config.Registration, labels.Labels, error) {
+	token := args.Token
+	if args.TokenFile != "" {
+		data, err := os.ReadFile(args.TokenFile)
 		if err != nil {
-			return nil, fmt.Errorf("cannot read the token file: %s, %v", regArgs.TokenFile, err)
+			return nil, nil, fmt.Errorf("cannot read the token file: %s, %w", args.TokenFile, err)
 		}
-		token = string(tokenBytes)
-	case regArgs.Token != "":
-		token = regArgs.Token
-	default:
+		token = string(data)
+	} else if token == "" {
 		token = os.Getenv(registerTokenEnvVar)
-		if token == "" && regArgs.NoInteractive {
-			return nil, fmt.Errorf("missing token, token-file argument, or %s environment variable", registerTokenEnvVar)
+		if token == "" && args.NoInteractive {
+			return nil, nil, fmt.Errorf("missing token, token-file argument, or %s environment variable", registerTokenEnvVar)
 		}
 	}
-	inputs := &registerInputs{
-		InstanceAddr: strings.TrimSpace(regArgs.InstanceAddr),
-		Token:        strings.TrimSpace(token),
-		RunnerName:   strings.TrimSpace(regArgs.RunnerName),
-		Ephemeral:    regArgs.Ephemeral,
-	}
-	if labels := strings.TrimSpace(regArgs.Labels); labels != "" {
-		inputs.Labels = trimLabels(strings.Split(labels, ","))
-	}
-	return inputs, nil
-}
 
-func registerInteractive(ctx context.Context, configFile string, regArgs *registerArgs) error {
-	var (
-		reader = bufio.NewReader(os.Stdin)
-		stage  = StageInputInstance
-	)
+	reg := &config.Registration{
+		Address:   strings.TrimSpace(args.InstanceAddr),
+		Token:     strings.TrimSpace(token),
+		Name:      strings.TrimSpace(args.RunnerName),
+		Ephemeral: args.Ephemeral,
+	}
+	reader := bufio.NewReader(input)
+	ask := func(prompt string) (string, error) {
+		logging.Info(prompt)
+		line, err := reader.ReadString('\n')
+		return strings.TrimSpace(line), err
+	}
+	if args.NoInteractive {
+		if reg.Address == "" {
+			return nil, nil, errors.New("instance address is empty")
+		}
+		if reg.Token == "" {
+			return nil, nil, errors.New("token is empty")
+		}
+	} else {
+		if info, err := os.Stat(cfg.Runner.File); err == nil && !info.IsDir() {
+			answer, err := ask("Runner is already registered, overwrite local config? [y/N]")
+			if err != nil || !strings.EqualFold(answer, "y") {
+				return nil, nil, err
+			}
+		}
+		var err error
+		for reg.Address == "" {
+			if reg.Address, err = ask("Enter the Gitea instance URL (for example, https://gitea.com/):"); err != nil {
+				return nil, nil, err
+			}
+		}
+		for reg.Token == "" {
+			if reg.Token, err = ask("Enter the runner token:"); err != nil {
+				return nil, nil, err
+			}
+		}
+	}
 
-	cfg, err := config.LoadDefault(configFile)
-	if err != nil {
-		return fmt.Errorf("failed to load config: %v", err)
-	}
-	if f, err := os.Stat(cfg.Runner.File); err == nil && !f.IsDir() {
-		stage = StageOverwriteLocalConfig
-	}
-	inputs, err := initInputs(regArgs)
-	if err != nil {
-		return err
-	}
-
-	for {
-		cmdString := inputs.stageValue(stage)
-		if cmdString == "" {
-			printStageHelp(stage)
-			var err error
-			cmdString, err = reader.ReadString('\n')
+	if reg.Name == "" {
+		reg.Name, _ = os.Hostname()
+		if !args.NoInteractive {
+			name, err := ask(fmt.Sprintf("Enter the runner name (leave blank for %s):", reg.Name))
 			if err != nil {
-				return err
+				return nil, nil, err
+			}
+			if name != "" {
+				reg.Name = name
 			}
 		}
-		stage = inputs.assignToNext(stage, strings.TrimSpace(cmdString), cfg)
+	}
 
-		if stage == StageWaitingForRegistration {
-			logging.Infof("Registering runner, name=%s, instance=%s, labels=%v.", inputs.RunnerName, inputs.InstanceAddr, inputs.Labels)
-			if err := doRegister(ctx, cfg, inputs); err != nil {
-				return fmt.Errorf("failed to register runner: %w", err)
+	raw := strings.TrimSpace(args.Labels)
+	configured := len(cfg.Runner.Labels) > 0
+	if configured && raw != "" {
+		logging.Warn("Ignoring --labels in favor of runner.labels in the config file.")
+	}
+
+retry:
+	for {
+		if !configured && raw == "" && !args.NoInteractive {
+			var err error
+			if raw, err = ask("Enter the runner labels, comma-separated (leave blank for the default labels):"); err != nil {
+				return nil, nil, err
 			}
-			logging.Infof("Runner registered successfully.")
-			return nil
+		}
+		values := defaultLabels
+		if configured {
+			values = cfg.Runner.Labels
+		} else if raw != "" {
+			values = strings.Split(raw, ",")
 		}
 
-		if stage == StageExit {
-			return nil
+		reg.Labels = nil
+		var parsed labels.Labels
+		for _, value := range values {
+			value = strings.TrimSpace(value)
+			label, err := labels.Parse(value)
+			switch {
+			case err == nil:
+				reg.Labels = append(reg.Labels, value)
+				parsed = append(parsed, label)
+			case args.NoInteractive:
+				return nil, nil, fmt.Errorf("failed to register runner: failed to parse label %q: %w", value, err)
+			case configured:
+				logging.WithError(err).Warnf("ignored invalid label %q", value)
+			default:
+				logging.Info("Invalid labels, please input again.")
+				raw = ""
+				continue retry
+			}
 		}
-
-		if stage <= StageUnknown {
-			logging.Errorf("Invalid input, please re-run act command.")
-			return nil
+		if len(parsed) == 0 {
+			logging.Warn("no valid labels configured in config file, runner may not be able to pick up jobs")
 		}
+		return reg, parsed, nil
 	}
 }
 
-func printStageHelp(stage registerStage) {
-	switch stage {
-	case StageOverwriteLocalConfig:
-		logging.Info("Runner is already registered, overwrite local config? [y/N]")
-	case StageInputInstance:
-		logging.Info("Enter the Gitea instance URL (for example, https://gitea.com/):")
-	case StageInputToken:
-		logging.Info("Enter the runner token:")
-	case StageInputRunnerName:
-		hostname, _ := os.Hostname()
-		logging.Infof("Enter the runner name (if set empty, use hostname: %s):\n", hostname)
-	case StageInputLabels:
-		logging.Info("Enter the runner labels, leave blank to use the default labels (comma-separated, for example, ubuntu-latest:docker://docker.gitea.com/runner-images:ubuntu-latest):")
-	case StageWaitingForRegistration:
-		logging.Info("Waiting for registration...")
+func lockRunnerFile(file string) (func(), error) {
+	release, err := lock.TryLock(file)
+	if errors.Is(err, lock.ErrLocked) {
+		return nil, fmt.Errorf("%q: %w, each runner process needs its own runner file (runner.file)", file, err)
 	}
+	if err != nil {
+		logging.Warnf("could not lock runner file %q, continuing without the single-process guard: %v", file, err)
+		return func() {}, nil
+	}
+	return func() { _ = release() }, nil
 }
 
-func registerNoInteractive(ctx context.Context, configFile string, regArgs *registerArgs) error {
-	cfg, err := config.LoadDefault(configFile)
+func doRegister(ctx context.Context, cfg *config.Config, reg *config.Registration, parsed labels.Labels) error {
+	unlock, err := lockRunnerFile(cfg.Runner.File)
 	if err != nil {
 		return err
 	}
-	inputs, err := initInputs(regArgs)
-	if err != nil {
-		return err
-	}
-	// specify labels in config file.
-	if len(cfg.Runner.Labels) > 0 {
-		if len(inputs.Labels) > 0 {
-			logging.Warn("Labels from command will be ignored, use labels defined in config file.")
-		}
-		inputs.Labels = trimLabels(cfg.Runner.Labels)
-	}
-	if len(inputs.Labels) == 0 {
-		inputs.Labels = defaultLabels
-	}
+	defer unlock()
 
-	if inputs.RunnerName == "" {
-		inputs.RunnerName, _ = os.Hostname()
-		logging.Infof("Runner name is empty, use hostname '%s'.", inputs.RunnerName)
-	}
-	if err := inputs.validate(); err != nil {
-		logging.WithError(err).Errorf("Invalid input, please re-run act command.")
-		return err
-	}
-	if err := doRegister(ctx, cfg, inputs); err != nil {
-		return fmt.Errorf("failed to register runner: %w", err)
-	}
-	logging.Infof("Runner registered successfully.")
-	return nil
-}
-
-func doRegister(ctx context.Context, cfg *config.Config, inputs *registerInputs) error {
-	// Refuse to rewrite the runner file while another process is using it.
-	releaseLock, err := lock.TryLock(cfg.Runner.File)
-	switch {
-	case errors.Is(err, lock.ErrLocked):
-		return fmt.Errorf("another process is already using %q; stop it before re-registering", cfg.Runner.File)
-	case err != nil:
-		// Best-effort guard: if the lock file can't be created, warn and
-		// register anyway; writing the runner file will surface any real
-		// permission problem with a clearer error.
-		logging.Warnf("could not lock runner file %q, continuing without the single-process guard: %v", cfg.Runner.File, err)
-	default:
-		defer func() { _ = releaseLock() }()
-	}
-
-	// initial http client
 	cli := client.New(
-		inputs.InstanceAddr,
+		reg.Address,
 		cfg.Runner.TLSConfig(),
 		"",
 		"",
@@ -351,34 +243,17 @@ func doRegister(ctx context.Context, cfg *config.Config, inputs *registerInputs)
 	)
 
 	if _, err := cli.Ping(ctx, &pingv1.PingRequest{
-		Data: inputs.RunnerName,
+		Data: reg.Name,
 	}); err != nil {
 		return fmt.Errorf("cannot ping the Gitea instance server: %w", err)
 	}
 	logging.Debug("Successfully pinged the Gitea instance server")
 
-	reg := &config.Registration{
-		Name:      inputs.RunnerName,
-		Token:     inputs.Token,
-		Address:   inputs.InstanceAddr,
-		Labels:    inputs.Labels,
-		Ephemeral: inputs.Ephemeral,
-	}
-
-	ls := make([]string, len(reg.Labels))
-	for i, v := range reg.Labels {
-		l, err := labels.Parse(v)
-		if err != nil {
-			return fmt.Errorf("failed to parse label %q: %w", v, err)
-		}
-		ls[i] = l.Name
-	}
-	// register new runner.
 	resp, err := cli.Register(ctx, &runnerv1.RegisterRequest{
 		Name:         reg.Name,
 		Token:        reg.Token,
 		Version:      ver.Version(),
-		Labels:       ls,
+		Labels:       parsed.Names(),
 		Ephemeral:    reg.Ephemeral,
 		Capabilities: run.RunnerCapabilities(),
 	})
@@ -392,7 +267,7 @@ func doRegister(ctx context.Context, cfg *config.Config, inputs *registerInputs)
 	reg.Name = resp.Runner.Name
 	reg.Token = resp.Runner.Token
 
-	if inputs.Ephemeral != resp.Runner.Ephemeral {
+	if reg.Ephemeral != resp.Runner.Ephemeral {
 		// TODO we cannot remove the configuration via runner api, if we return an error here we just fill the database
 		logging.Error("poller: cannot register new runner as ephemeral upgrade Gitea to gain security, run-once will be used automatically")
 	}

@@ -97,18 +97,22 @@ func TestNames(t *testing.T) {
 }
 
 func TestToStrings(t *testing.T) {
-	ls := mustParse(t,
+	raw := []string{
 		"ubuntu:docker://node:18",
 		"self-hosted:host",
 		"bare",
 		"pool:e57e18d4",
-	)
+	}
+	ls := mustParse(t, raw...)
 	require.Equal(t, []string{
 		"ubuntu:docker://node:18",
 		"self-hosted:host",
 		"bare:host",
 		"pool:e57e18d4",
 	}, ls.ToStrings())
+	require.True(t, ls.Equal(raw))
+	raw[1], raw[2] = raw[2], raw[1]
+	require.False(t, ls.Equal(raw))
 }
 
 func TestOpaqueLabelRoundTrip(t *testing.T) {

@@ -459,6 +459,23 @@ func TestLoadDefault_ExternalCacheSecret(t *testing.T) {
 	}
 }
 
+func TestLoadDefault_WithoutHome(t *testing.T) {
+	t.Setenv("HOME", "")
+	t.Setenv("USERPROFILE", "")
+	dir := t.TempDir()
+	t.Chdir(dir)
+	cfg, err := LoadDefault(write(t, `
+host:
+  workdir_parent: jobs
+cache:
+  external_server: http://cache.invalid
+  external_secret: test
+`))
+	require.NoError(t, err)
+	assert.Empty(t, cfg.Cache.Dir)
+	assert.Equal(t, filepath.Join(dir, "jobs"), cfg.Host.WorkdirParent)
+}
+
 func TestLoadDefault_ShippedConfigsChangeNothing(t *testing.T) {
 	hook := logtest.SetDefault(t)
 

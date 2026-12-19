@@ -119,14 +119,15 @@ func TestHandler_Upstream(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, http.StatusServiceUnavailable, resp.StatusCode)
 	assert.Equal(t, map[string]string{"code": "unavailable", "msg": "cache upstream is unavailable"}, failure)
+	handler.Cleanup()
+	assert.Zero(t, handler.gcAt)
 	assert.NoDirExists(t, dir)
 }
 
 func TestHandler(t *testing.T) {
 	t.Parallel()
 	const version = "c19da02a2bd7e77277f1ac29ab45c09b7d46a4ee758284e26bb3045ad11d9d20"
-	dir := filepath.Join(t.TempDir(), "artifactcache")
-	handler, err := StartHandler(Options{Dir: dir})
+	handler, err := StartHandler(Options{Dir: filepath.Join(t.TempDir(), "artifactcache")})
 	require.NoError(t, err)
 	handler.RegisterJob(testToken, JobCredential{Repo: testRepo})
 
@@ -274,13 +275,7 @@ func TestHandler(t *testing.T) {
 	t.Run("upload write failure returns only error", func(t *testing.T) {
 		id := reserveCache(t, testClient, base, strings.ToLower(t.Name()), version, 100)
 
-		storageFile := filepath.Join(dir, "not-a-directory")
-		require.NoError(t, os.WriteFile(storageFile, []byte("blocked"), 0o600))
-		originalStorage := handler.storage
-		handler.storage = &Storage{rootDir: storageFile}
-		defer func() {
-			handler.storage = originalStorage
-		}()
+		require.NoError(t, os.MkdirAll(handler.storage.(*Storage).tempName(id, 0), 0o755))
 
 		req, err := http.NewRequest(http.MethodPatch,
 			fmt.Sprintf("%s/caches/%d", base, id), bytes.NewReader(make([]byte, 100)))
@@ -489,7 +484,7 @@ func uploadCacheNormally(t *testing.T, base, key, version string, content []byte
 	return id
 }
 
-func TestHandler_gcCache(t *testing.T) {
+func TestHandler_Cleanup(t *testing.T) {
 	t.Parallel()
 	dir := filepath.Join(t.TempDir(), "artifactcache")
 	handler, err := StartHandler(Options{Dir: dir, Policy: Policy{Retention: testRetention}})
@@ -575,7 +570,7 @@ func TestHandler_gcCache(t *testing.T) {
 	require.NoError(t, db.Close())
 
 	handler.gcAt = time.Time{}
-	handler.gcCache()
+	handler.Cleanup()
 
 	db, err = handler.openDB()
 	require.NoError(t, err)
@@ -684,7 +679,7 @@ func TestHandler_evictPolicy(t *testing.T) {
 			}
 			handler := newTestHandler(t, tc.policy, tc.entries...)
 			handler.gcAt = time.Time{}
-			handler.gcCache()
+			handler.Cleanup()
 			assert.ElementsMatch(t, tc.kept, keptKeys(t, handler, tc.entries))
 		})
 	}
@@ -742,7 +737,7 @@ func TestHandler_SweepKeepsEntriesWhenBlobsSurviveAcrossBatches(t *testing.T) {
 	}
 
 	handler.gcAt = time.Time{}
-	handler.gcCache()
+	handler.Cleanup()
 
 	assert.Len(t, keptKeys(t, handler, caches), len(caches), "an entry must outlive a blob that could not be removed")
 }
@@ -854,15 +849,18 @@ func TestHandler_evictOnCommit(t *testing.T) {
 	assert.Empty(t, keptKeys(t, handler, []*Cache{full}))
 }
 
-func TestHandler_gcCacheInterval(t *testing.T) {
+func TestHandler_CleanupInterval(t *testing.T) {
 	t.Parallel()
-	cache := &Cache{Key: "temp", UsedAt: time.Now().Add(-time.Hour).Unix()}
+	cache := &Cache{Key: "old", UsedAt: time.Now().Add(-time.Hour).Unix(), Complete: true, Size: miB}
 	handler := newTestHandler(t, Policy{SweepInterval: 30 * time.Minute}, cache)
+	handler.freeDisk = func(_dir string) (uint64, error) { return defaultMinFreeDisk - miB, nil }
+	handler.Cleanup()
+	assert.Equal(t, []string{"old"}, keptKeys(t, handler, []*Cache{cache}))
 
 	logger, logs := logtest.NewLogger()
 	handler.logger = logger
 	handler.gcAt = time.Now().Add(-45 * time.Minute)
-	handler.gcCache()
+	handler.Cleanup()
 	assert.Empty(t, keptKeys(t, handler, []*Cache{cache}))
 	assert.Equal(t, fmt.Sprintf("deleted cache %d", cache.ID), logs.LastRecord().Message)
 }
@@ -1217,7 +1215,7 @@ func TestHandler_GC_DedupPerRepoAndRef(t *testing.T) {
 	}
 	handler := newTestHandler(t, Policy{}, entries...)
 	handler.gcAt = time.Time{}
-	handler.gcCache()
+	handler.Cleanup()
 
 	assert.Len(t, keptKeys(t, handler, entries), len(entries))
 }

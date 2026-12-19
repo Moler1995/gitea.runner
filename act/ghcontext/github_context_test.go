@@ -36,6 +36,11 @@ func TestSetRef(t *testing.T) {
 		},
 		{
 			eventName: "pull_request",
+			ref:       "refs/heads/master",
+			refName:   "master",
+		},
+		{
+			eventName: "pull_request",
 			event: map[string]any{
 				"number": 1234.,
 			},

@@ -51,6 +51,13 @@ func Parse(str string) (*Label, error) {
 
 type Labels []*Label
 
+func (l Labels) Equal(raw []string) bool {
+	return slices.EqualFunc(l, raw, func(label *Label, value string) bool {
+		parsed, err := Parse(value)
+		return err == nil && *label == *parsed
+	})
+}
+
 func (l Labels) RequireDocker() bool {
 	return slices.ContainsFunc(l, func(label *Label) bool { return label.Schema == SchemeDocker })
 }
@@ -68,9 +75,8 @@ func (l Labels) Lookup(name string) *Label {
 	return folded
 }
 
-// PickPlatform returns the platform of the first runs-on entry this runner has a label for, or "".
 func (l Labels) PickPlatform(runsOn []string) string {
-	for _, exact := range []bool{true, false} { // Gitea assigns jobs ignoring case, an exactly named label still goes first
+	for _, exact := range []bool{true, false} {
 		for _, name := range runsOn {
 			label := l.Lookup(name)
 			if label == nil || exact && label.Name != name {

@@ -42,9 +42,9 @@ import (
 func TestJobExecutor(t *testing.T) {
 	t.Parallel()
 	tables := []TestJobFileInfo{
-		{workdir, "uses-and-run-in-one-step", "push", "Invalid run/uses syntax for job:test step:Test", platforms, secrets},
-		{workdir, "uses-github-empty", "push", "Expected format {org}/{repo}[/path]@ref", platforms, secrets},
-		{workdir, "uses-github-noref", "push", "Expected format {org}/{repo}[/path]@ref", platforms, secrets},
+		{workdir, "uses-and-run-in-one-step", "push", "invalid run/uses syntax for job:test step:Test", platforms, secrets},
+		{workdir, "uses-github-empty", "push", "invalid run/uses syntax for job:test step:empty", platforms, secrets},
+		{workdir, "uses-github-noref", "push", `invalid action "actions/checkout", expected {owner}/{repo}[/{path}]@{ref}`, platforms, secrets},
 		{workdir, "uses-github-root", "push", "", platforms, secrets},
 		{workdir, "uses-docker-url", "push", "", platforms, secrets},
 		{workdir, "job-nil-step", "push", "invalid Step 0: missing run or uses key", platforms, secrets},
@@ -80,6 +80,15 @@ func TestJobExecutor(t *testing.T) {
 
 type jobInfoMock struct {
 	mock.Mock
+}
+
+func jobWithSteps(steps []*model.Step) *jobInfoMock {
+	job := &jobInfoMock{}
+	job.On("steps").Return(steps)
+	for _, method := range []string{"startContainer", "interpolateOutputs", "stopContainer", "closeContainer"} {
+		job.On(method).Return(noopExecutor)
+	}
+	return job
 }
 
 func (jim *jobInfoMock) steps() []*model.Step {
@@ -266,19 +275,12 @@ type actionStepMock struct {
 
 func TestNewJobExecutorDownloadsAllActionsBeforeTheFirstStep(t *testing.T) {
 	ctx := common.WithJobErrorContainer(t.Context())
-	jim := &jobInfoMock{}
 	sfm := &stepFactoryMock{}
 	rc := makeTestRC(t, "{}")
 	rc.JobContainer = &jobContainerMock{}
 
 	steps := []*model.Step{{ID: "1"}, {ID: "2"}}
 	executorOrder := make([]string, 0)
-
-	jim.On("steps").Return(steps)
-	jim.On("startContainer").Return(func(context.Context) error { return nil })
-	jim.On("stopContainer").Return(func(context.Context) error { return nil })
-	jim.On("closeContainer").Return(func(context.Context) error { return nil })
-	jim.On("interpolateOutputs").Return(func(context.Context) error { return nil })
 
 	for _, stepModel := range steps {
 		sm := &stepMock{}
@@ -294,13 +296,13 @@ func TestNewJobExecutorDownloadsAllActionsBeforeTheFirstStep(t *testing.T) {
 			executorOrder = append(executorOrder, "step"+stepModel.ID)
 			return nil
 		})
-		sm.On("post").Return(func(context.Context) error { return nil })
+		sm.On("post").Return(noopExecutor)
 
 		defer sm.AssertExpectations(t)
 	}
 
 	logger, hook := logtest.NewLogger()
-	err := newJobExecutor(jim, sfm, rc)(common.WithLogger(ctx, logger.With("job", "test")))
+	err := newJobExecutor(jobWithSteps(steps), sfm, rc)(common.WithLogger(ctx, logger.With("job", "test")))
 	require.NoError(t, err)
 
 	assert.Equal(t, "success", rc.Run.Job().Result)
@@ -325,6 +327,25 @@ func TestNewJobExecutorDownloadsAllActionsBeforeTheFirstStep(t *testing.T) {
 		"Run Pre 1",
 		"Run Pre 2",
 	}, setup)
+}
+
+func TestStepDisplayNameOnce(t *testing.T) {
+	const name = "${{ hashFiles('go.sum') }}"
+	job := jobWithSteps([]*model.Step{
+		{Name: name, Run: "true", Shell: "sh"},
+		{Name: name, Run: "true", If: yaml.Node{Value: "false"}},
+	})
+	rc := makeTestRC(t, "{}")
+	var commands []string
+	jobContainer := &hashFilesContainer{}
+	jobContainer.ExecutionsEnvironment = &hookContainer{}
+	jobContainer.execute = func(command []string, _env map[string]string, _user, _workdir string) common.Executor {
+		commands = append(commands, command[0])
+		return noopExecutor
+	}
+	rc.JobContainer = jobContainer
+	require.NoError(t, newJobExecutor(job, &stepFactoryImpl{}, rc)(common.WithDryrun(t.Context(), true)))
+	assert.Equal(t, []string{"node", "sh", "node"}, commands)
 }
 
 func TestNewJobExecutor(t *testing.T) {
@@ -558,7 +579,7 @@ func TestSetJobResultMatrixContinueOnError(t *testing.T) {
 		"all tolerated failures fail neither the run nor its caller":      true,
 	} {
 		t.Run(name, func(t *testing.T) {
-			run := makeTestRC(t, "continue-on-error: ${{ matrix.experimental }}").Run
+			run := makeTestRC(t, "continue-on-error: ${{ matrix.experimental }}\nsteps: [run: exit 1]").Run
 			job := run.Job()
 			var siblings sync.WaitGroup
 			for _, experimental := range []bool{true, tolerated} {
@@ -655,11 +676,6 @@ func TestStepSummaryRetriesWithinPhaseTimeout(t *testing.T) {
 		rc.runtimeToken = fakeRuntimeToken(56)
 		summaryPath := container.JoinPath(rc.JobContainer.GetActPath(), "summary.md")
 		steps := []*model.Step{{ID: "first"}, {ID: "second"}}
-		job := &jobInfoMock{}
-		job.On("steps").Return(steps)
-		for _, method := range []string{"startContainer", "interpolateOutputs", "stopContainer", "closeContainer"} {
-			job.On(method).Return(noopExecutor)
-		}
 		step := &stepMock{}
 		step.On("pre").Return(noopExecutor)
 		step.On("post").Return(noopExecutor)
@@ -671,7 +687,7 @@ func TestStepSummaryRetriesWithinPhaseTimeout(t *testing.T) {
 		})
 		factory := &stepFactoryMock{}
 		factory.On("newStep", mock.Anything, rc).Return(step, nil)
-		require.NoError(t, newJobExecutor(job, factory, rc)(t.Context()))
+		require.NoError(t, newJobExecutor(jobWithSteps(steps), factory, rc)(t.Context()))
 		assert.Equal(t, jobSummaryUploadPhaseTimeout, time.Since(start))
 		synctest.Wait()
 		assert.Equal(t, []string{"first", "first", "second"}, attempts)
@@ -913,6 +929,7 @@ func TestEvaluateJobContinueOnError(t *testing.T) {
 		{"false", "continue-on-error: false\nruns-on: ubuntu-latest", false},
 		{"expression true", "continue-on-error: ${{ 'x' == 'x' }}\nruns-on: ubuntu-latest", true},
 		{"expression false", "continue-on-error: ${{ 'x' != 'x' }}\nruns-on: ubuntu-latest", false},
+		{"string false", "continue-on-error: ${{ 'false' }}", false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

@@ -91,17 +91,19 @@ func TestCompositeActionParity(t *testing.T) {
 		assert.NotContains(t, composite.Env, "INPUT_EXTRA")
 	})
 
-	t.Run("propagates pre failures", func(t *testing.T) {
+	t.Run("preparation failure stops composites", func(t *testing.T) {
 		setFetch(t, func(_ctx context.Context, _input git.NewGitCloneExecutorInput) (string, string, error) {
 			return "", "", assert.AnError
 		})
-		rc := &RunContext{
-			Config:       &Config{GitHubInstance: "github.com", PresetGitHubContext: &model.GithubContext{}},
-			Run:          &model.Run{JobID: "job", Workflow: &model.Workflow{Jobs: map[string]*model.Job{"job": {}}}},
-			JobContainer: &jobContainerMock{},
-		}
-
-		require.ErrorIs(t, rc.compositeExecutor(&model.Action{Runs: model.ActionRuns{Using: "composite", Steps: []model.Step{{ID: "nested", Uses: "org/action@v1"}}}}).pre(t.Context()), assert.AnError)
+		rc := makeTestRC(t, "{}")
+		rc.JobContainer = &hookContainer{}
+		action := &model.Action{Runs: model.ActionRuns{Using: "composite", Steps: []model.Step{
+			{Run: "build", Shell: "sh"}, {Uses: "org/action@v1"},
+		}}}
+		require.ErrorIs(t, rc.compositeExecutor(action).pre(t.Context()), assert.AnError)
+		local := &stepActionLocal{RunContext: rc, Step: &model.Step{Uses: "./release"}, action: action}
+		require.ErrorIs(t, execAsComposite(t.Context(), local, nil), assert.AnError)
+		assert.Empty(t, local.compositeRunContext.StepResults)
 	})
 
 	t.Run("composite steps of every stage share masks with the job", func(t *testing.T) {

@@ -31,7 +31,7 @@ type stepActionRemote struct {
 	env                 map[string]string
 	remoteAction        *remoteAction
 	actionDir           string // the repository at the resolved commit, shared by the job's actions in it
-	resolvedSha         string // set on the first step preparing the repository
+	resolvedSha         string
 	preStepStarted      bool
 }
 
@@ -62,9 +62,8 @@ func (sar *stepActionRemote) skipsLocalCheckout(remote *remoteAction, github *mo
 }
 
 func (sar *stepActionRemote) prepareActionExecutor() common.Executor {
-	return func(ctx context.Context) error {
+	load := func(ctx context.Context) error {
 		if sar.remoteAction != nil && sar.action != nil {
-			// we are already good to run
 			return nil
 		}
 
@@ -112,7 +111,9 @@ func (sar *stepActionRemote) prepareActionExecutor() common.Executor {
 				return ctx.Err()
 			}
 		}
-		sar.resolvedSha, download.sha = download.sha, ""
+		if rc == job {
+			sar.resolvedSha, download.sha = download.sha, ""
+		}
 		var refErr *git.Error
 		switch {
 		case errors.As(download.err, &refErr) && errors.Is(download.err, git.ErrShortRef):
@@ -137,6 +138,15 @@ func (sar *stepActionRemote) prepareActionExecutor() common.Executor {
 		sar.action, err = sar.readAction(ctx, sar.Step, sar.actionDir, sar.remoteAction.Path, remoteReader)
 		return err
 	}
+
+	return common.NewPipelineExecutor(load, func(ctx context.Context) error {
+		if sar.action == nil || !sar.action.Runs.Using.IsComposite() || sar.compositeSteps != nil {
+			return nil
+		}
+		sar.getCompositeRunContext(ctx, nil)
+		_ = sar.compositeSteps.prepare(ctx) // a child that fails here fails its own step, under the caller's continue-on-error
+		return nil
+	})
 }
 
 func (sar *stepActionRemote) actionDownloadInfo() (reference, sha string) { // once per job, as actions/runner reports
@@ -154,7 +164,7 @@ func (sar *stepActionRemote) pre() common.Executor {
 		runStepExecutor(sar, stepStagePre, func(ctx context.Context) error {
 			sar.preStepStarted = true
 			return runActionHook(sar, stepStagePre)(ctx)
-		}).If(hasPreStep(sar)).If(shouldRunPreStep(sar)))
+		}).If(func(_ctx context.Context) bool { return hasPreStep(sar) }))
 }
 
 func (sar *stepActionRemote) main() common.Executor {
@@ -164,10 +174,6 @@ func (sar *stepActionRemote) main() common.Executor {
 			github := getStepGithubContext(ctx, sar)
 			if sar.skipsLocalCheckout(sar.remoteAction, github) {
 				printRunActionHeader(ctx, sar.Step, nil, sar.env, sar.RunContext)
-				if sar.RunContext.Config.BindWorkdir {
-					common.Logger(ctx).Debugf("Skipping local actions/checkout because you bound your workspace")
-					return nil
-				}
 				copyToPath := path.Join(sar.RunContext.JobContainer.ToContainerPath(sar.RunContext.Config.Workdir), sar.Step.With["path"])
 				return sar.RunContext.JobContainer.CopyDir(copyToPath, sar.RunContext.Config.Workdir+string(filepath.Separator)+".", sar.RunContext.Config.UseGitIgnore, false)(ctx)
 			}
@@ -232,13 +238,7 @@ func (sar *stepActionRemote) getCompositeRunContext(ctx context.Context, inputs 
 		sar.compositeRunContext.parentAction = sar.remoteAction
 		sar.compositeSteps = sar.compositeRunContext.compositeExecutor(sar.action)
 	} else {
-		// Re-evaluate environment here. For remote actions the environment
-		// need to be re-created for every stage (pre, main, post) as there
-		// might be required context changes (inputs/outputs) while the action
-		// stages are executed. (e.g. the output of another action is the
-		// input for this action during the main stage, but the env
-		// was already created during the pre stage)
-		sar.compositeRunContext.setCompositeActionEnv(sar.env, inputs)
+		sar.compositeRunContext.setCompositeActionEnv(ctx, sar.env, inputs)
 		sar.compositeRunContext.ExtraPath = sar.RunContext.ExtraPath
 	}
 	return sar.compositeRunContext
@@ -321,18 +321,4 @@ func newRemoteAction(action string, github *model.GithubContext, instanceURL str
 		}
 	}
 	return ra, nil
-}
-
-func safeFilename(s string) string {
-	return strings.NewReplacer(
-		`<`, "-",
-		`>`, "-",
-		`:`, "-",
-		`"`, "-",
-		`/`, "-",
-		`\`, "-",
-		`|`, "-",
-		`?`, "-",
-		`*`, "-",
-	).Replace(s)
 }

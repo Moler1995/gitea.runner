@@ -29,7 +29,6 @@ import (
 	"gitea.com/gitea/runner/act/common/logging"
 	"gitea.com/gitea/runner/act/container"
 
-	"gitea.dev/actionslib/pkg/exprparser"
 	"gitea.dev/actionslib/pkg/model"
 	"gitea.dev/actionslib/pkg/protocol"
 	unicodeencoding "golang.org/x/text/encoding/unicode"
@@ -191,13 +190,15 @@ func newJobExecutor(info jobInfo, sf stepFactory, rc *RunContext) common.Executo
 			preparers = append(preparers, preparer)
 		}
 
+		action, _ := step.(actionStep)
+		var displayName string
 		runPhase := func(stage stepStage, executor common.Executor) common.Executor {
-			return useStepLogger(rc, stepModel, stage, func(ctx context.Context) error {
-				rc.CurrentStepIndex = i
-				err := executor(ctx)
-				reportStepError(ctx, rc, err)
-				return err
-			})
+			return func(ctx context.Context) error {
+				if stage == stepStageMain || stage == stepStagePre && action != nil && hasPreStep(action) {
+					displayName = rc.ExprEval.InterpolateName(ctx, stepModel.String())
+				}
+				return rc.runStepPhase(ctx, stepModel, stepPhase{stage, displayName}, executor)
+			}
 		}
 		stepPreSteps = append(stepPreSteps, runPhase(stepStagePre, step.pre()))
 		steps = append(steps, runPhase(stepStageMain, step.main()))
@@ -421,14 +422,12 @@ func applyJobTimeout(ctx context.Context, rc *RunContext, job *model.Job) (conte
 
 // evaluateJobContinueOnError evaluates the job-level continue-on-error expression.
 func evaluateJobContinueOnError(ctx context.Context, rc *RunContext, job *model.Job) bool {
-	expr := strings.TrimSpace(job.RawContinueOnError)
-	if expr == "" {
+	if job.RawContinueOnError == "" {
 		return false
 	}
-	continueOnError, err := EvalBool(ctx, rc.NewExpressionEvaluator(ctx), expr, exprparser.DefaultStatusCheckNone)
+	continueOnError, err := rc.NewExpressionEvaluator(ctx).continueOnError(ctx, job.RawContinueOnError)
 	if err != nil {
-		common.Logger(ctx).Warnf("continue-on-error expression %q evaluation failed: %v", expr, err)
-		return false
+		common.Logger(ctx).Warn(err)
 	}
 	return continueOnError
 }
@@ -685,9 +684,18 @@ func useJobStageLogger(stage string, executor common.Executor) common.Executor {
 	}
 }
 
-func useStepLogger(rc *RunContext, stepModel *model.Step, stage stepStage, executor common.Executor) common.Executor {
-	return func(ctx context.Context) error {
-		ctx = withStepLogger(ctx, stepModel.Number, stepModel.ID, rc.ExprEval.InterpolateName(ctx, stepModel.String()), stage.String())
-		return rc.withCommandLogWriter(ctx, executor)
-	}
+type stepPhaseKey struct{}
+
+type stepPhase struct {
+	stage stepStage
+	name  string
+}
+
+func (rc *RunContext) runStepPhase(ctx context.Context, step *model.Step, phase stepPhase, executor common.Executor) error {
+	rc.CurrentStepIndex = step.Number
+	ctx = withStepLogger(ctx, step.Number, step.ID, phase.name, phase.stage.String())
+	ctx = context.WithValue(ctx, stepPhaseKey{}, phase)
+	err := rc.withCommandLogWriter(ctx, executor)
+	reportStepError(ctx, rc, err)
+	return err
 }

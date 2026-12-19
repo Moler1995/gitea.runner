@@ -378,20 +378,24 @@ func stdcopyFrame(stream stdcopy.StdType, payload string) []byte {
 
 func TestDockerAttachFlushesTrailingLine(t *testing.T) {
 	for _, testcase := range []struct {
-		name string
-		tty  bool
+		name       string
+		tty        bool
+		autoRemove bool
+		condition  container.WaitCondition
 	}{
-		{name: "multiplexed"},
-		{name: "tty from container options", tty: true},
+		{name: "multiplexed", autoRemove: true, condition: container.WaitConditionRemoved},
+		{name: "tty from container options", tty: true, condition: container.WaitConditionNextExit},
 	} {
 		t.Run(testcase.name, func(t *testing.T) {
 			ctx := t.Context()
 			output := []byte("line one\nlast line without newline")
+			want := []string{"line one\n", "last line without newline"}
 			if !testcase.tty {
-				output = stdcopyFrame(stdcopy.Stdout, string(output))
+				output = append(stdcopyFrame(stdcopy.Stderr, "progress"), stdcopyFrame(stdcopy.Stdout, string(output))...)
+				want = append(want, "progress")
 			}
 			var lines []string
-			logWriter := common.NewLineWriter(func(line string) bool {
+			stdout, stderr := common.NewLineWriters(func(line string) bool {
 				lines = append(lines, line)
 				return true
 			})
@@ -408,38 +412,73 @@ func TestDockerAttachFlushesTrailingLine(t *testing.T) {
 				Return(io.NopCloser(bytes.NewReader(output)), nil)
 			statusCh := make(chan container.WaitResponse, 1)
 			statusCh <- container.WaitResponse{StatusCode: 0}
-			client.On("ContainerWait", ctx, "123", mobyclient.ContainerWaitOptions{Condition: container.WaitConditionNotRunning}).
+			wait := client.On("ContainerWait", mock.Anything, "123", mobyclient.ContainerWaitOptions{Condition: testcase.condition}).
 				Return(mobyclient.ContainerWaitResult{Result: statusCh})
-			cr := &containerReference{id: "123", cli: client, input: &NewContainerInput{Stdout: logWriter, Stderr: logWriter}}
+			client.On("ContainerStart", mock.Anything, "123", mobyclient.ContainerStartOptions{}).
+				NotBefore(wait).Return(mobyclient.ContainerStartResult{}, nil)
+			cr := &containerReference{id: "123", cli: client, input: &NewContainerInput{
+				Stdout: stdout, Stderr: stderr, AutoRemove: testcase.autoRemove, WorkingDir: "/workspace",
+			}}
 
-			require.NoError(t, cr.attach()(ctx))
-			require.NoError(t, cr.wait()(ctx))
-			assert.Equal(t, []string{"line one\n", "last line without newline"}, lines)
+			require.NoError(t, cr.Start(true)(ctx))
+			assert.Equal(t, want, lines)
 			assert.True(t, conn.closed.Load())
+			lines = nil
 			require.NoError(t, cr.DumpLogs(ctx))
-			assert.Equal(t, []string{"line one\n", "last line without newline", "line one\n", "last line without newline"}, lines)
+			assert.Equal(t, want, lines)
 			client.AssertExpectations(t)
 		})
 	}
 }
 
 func TestDockerAttachStreamClosesWithItsContext(t *testing.T) {
-	conn, peer := net.Pipe()
-	t.Cleanup(func() { _ = conn.Close() })
-	t.Cleanup(func() { _ = peer.Close() })
-	client := &mockDockerClient{}
-	client.On("ContainerInspect", mock.Anything, "123", mobyclient.ContainerInspectOptions{}).
-		Return(mobyclient.ContainerInspectResult{Container: container.InspectResponse{Config: &container.Config{}}}, nil)
-	client.On("ContainerAttach", mock.Anything, "123", mock.AnythingOfType("client.ContainerAttachOptions")).
-		Return(mobyclient.ContainerAttachResult{HijackedResponse: mobyclient.NewHijackedResponse(conn, "")}, nil)
-	client.On("ContainerStart", mock.Anything, "123", mobyclient.ContainerStartOptions{}).
-		Return(mobyclient.ContainerStartResult{}, errors.New("container start failed"))
-	cr := &containerReference{id: "123", cli: client, input: &NewContainerInput{}}
+	synctest.Test(t, func(t *testing.T) {
+		conn, peer := net.Pipe()
+		defer peer.Close()
+		client := &mockDockerClient{}
+		client.On("ContainerInspect", mock.Anything, "123", mobyclient.ContainerInspectOptions{}).
+			Return(mobyclient.ContainerInspectResult{Container: container.InspectResponse{Config: &container.Config{}}}, nil)
+		client.On("ContainerAttach", mock.Anything, "123", mock.AnythingOfType("client.ContainerAttachOptions")).
+			Return(mobyclient.ContainerAttachResult{HijackedResponse: mobyclient.NewHijackedResponse(conn, "")}, nil)
+		var waitCtx context.Context
+		waitErrors := make(chan error)
+		client.On("ContainerWait", mock.Anything, "123", mobyclient.ContainerWaitOptions{Condition: container.WaitConditionNextExit}).
+			Run(func(args mock.Arguments) {
+				waitCtx = args.Get(0).(context.Context)
+				context.AfterFunc(waitCtx, func() { waitErrors <- waitCtx.Err() })
+			}).Return(mobyclient.ContainerWaitResult{Error: waitErrors})
+		client.On("ContainerStart", mock.Anything, "123", mobyclient.ContainerStartOptions{}).
+			Return(mobyclient.ContainerStartResult{}, errors.New("container start failed"))
+		cr := &containerReference{id: "123", cli: client, input: &NewContainerInput{}}
 
-	ctx, cancel := context.WithCancel(t.Context())
-	require.ErrorContains(t, cr.Start(true)(ctx), "container start failed")
-	cancel()
-	<-cr.attachDone
+		require.ErrorContains(t, cr.Start(true)(t.Context()), "container start failed")
+		require.ErrorIs(t, waitCtx.Err(), context.Canceled)
+		_, err := peer.Read(make([]byte, 1))
+		require.ErrorIs(t, err, io.EOF)
+		client.AssertExpectations(t)
+	})
+}
+
+func TestDockerWorkspaceProbes(t *testing.T) {
+	ctx := t.Context()
+	client := &mockDockerClient{}
+	client.On("ContainerInspect", ctx, "123", mobyclient.ContainerInspectOptions{}).Return(mobyclient.ContainerInspectResult{}, nil)
+	client.On("ContainerStart", ctx, "123", mobyclient.ContainerStartOptions{}).Return(mobyclient.ContainerStartResult{}, nil)
+	cr := &containerReference{id: "123", cli: client, input: &NewContainerInput{}}
+	require.NoError(t, cr.Start(false)(ctx))
+
+	cr.input.WorkingDir = "/workspace"
+	for opt, id := range map[string]string{"-u": "1001", "-g": "1002"} {
+		client.On("ExecCreate", ctx, "123", mobyclient.ExecCreateOptions{Cmd: []string{"id", opt}, AttachStdout: true, AttachStderr: true}).
+			Return(mobyclient.ExecCreateResult{ID: opt}, nil).Once()
+		client.On("ExecAttach", ctx, opt, mobyclient.ExecAttachOptions{}).Return(mobyclient.ExecAttachResult{
+			Conn: &mockConn{}, Reader: bufio.NewReader(bytes.NewReader(stdcopyFrame(stdcopy.Stdout, id+"\n"))),
+		}, nil).Once()
+	}
+	client.On("ExecCreate", ctx, "123", mock.Anything).Run(func(args mock.Arguments) {
+		assert.Equal(t, []string{"chown", "-R", "1001:1002", "/workspace"}, args.Get(2).(mobyclient.ExecCreateOptions).Cmd)
+	}).Return(mobyclient.ExecCreateResult{}, assert.AnError).Once()
+	require.NoError(t, cr.Start(false)(ctx))
 	client.AssertExpectations(t)
 }
 
@@ -449,15 +488,14 @@ func TestDockerReadIDStreamClosesWithItsContext(t *testing.T) {
 	client := &mockDockerClient{}
 	client.On("ExecCreate", mock.Anything, "123", mock.AnythingOfType("client.ExecCreateOptions")).
 		Return(mobyclient.ExecCreateResult{ID: "id"}, nil)
+	cr := &containerReference{id: "123", cli: client}
 	const bufferSize = 16
 	for line, want := range map[string]int{"42\n": 42, strings.Repeat(" ", bufferSize) + "42\n": 0} {
 		stream := bytes.NewReader(stdcopyFrame(stdcopy.Stdout, line))
 		client.On("ExecAttach", mock.Anything, "id", mobyclient.ExecAttachOptions{}).Return(mobyclient.ExecAttachResult{
 			Conn: &mockConn{}, Reader: bufio.NewReaderSize(stream, bufferSize),
 		}, nil).Once()
-		var got int
-		require.NoError(t, (&containerReference{id: "123", cli: client}).tryReadID("-u", func(id int) { got = id })(t.Context()))
-		assert.Equal(t, want, got)
+		assert.Equal(t, want, cr.readID(t.Context(), "-u"))
 		assert.LessOrEqual(t, int(stream.Size())-stream.Len(), bufferSize)
 	}
 	client.On("ExecAttach", mock.Anything, "id", mobyclient.ExecAttachOptions{}).
@@ -465,7 +503,7 @@ func TestDockerReadIDStreamClosesWithItsContext(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
 
-	require.NoError(t, (&containerReference{id: "123", cli: client}).tryReadID("-u", func(int) { t.Error("read an ID after cancellation") })(ctx))
+	assert.Zero(t, cr.readID(ctx, "-u"))
 	client.AssertExpectations(t)
 }
 
@@ -474,17 +512,22 @@ func TestDockerWaitFailure(t *testing.T) {
 	statusCh := make(chan container.WaitResponse, 1)
 	statusCh <- container.WaitResponse{StatusCode: 2}
 	client := &mockDockerClient{}
-	client.On("ContainerWait", ctx, "123", mobyclient.ContainerWaitOptions{Condition: container.WaitConditionNotRunning}).
+	client.On("ContainerInspect", ctx, "123", mobyclient.ContainerInspectOptions{}).Return(mobyclient.ContainerInspectResult{}, nil)
+	client.On("ContainerAttach", ctx, "123", mock.Anything).Return(mobyclient.ContainerAttachResult{
+		Conn: &mockConn{}, Reader: bufio.NewReader(strings.NewReader("")),
+	}, nil)
+	client.On("ContainerWait", mock.Anything, "123", mobyclient.ContainerWaitOptions{Condition: container.WaitConditionNextExit}).
 		Return(mobyclient.ContainerWaitResult{Result: statusCh})
-	cr := &containerReference{id: "123", cli: client}
+	client.On("ContainerStart", mock.Anything, "123", mobyclient.ContainerStartOptions{}).Return(mobyclient.ContainerStartResult{}, nil)
+	cr := &containerReference{id: "123", cli: client, input: &NewContainerInput{}}
 
-	err := cr.wait()(ctx)
+	err := cr.Start(true)(ctx)
 	var exitErr ExitCodeError
 	require.ErrorAs(t, err, &exitErr)
 	assert.Equal(t, ExitCodeError(2), exitErr)
 	assert.Equal(t, "Process completed with exit code 2.", err.Error())
 	statusCh <- container.WaitResponse{Error: &container.WaitExitError{Message: "container wait failed"}}
-	require.EqualError(t, cr.wait()(ctx), "failed to wait for container: container wait failed")
+	require.EqualError(t, cr.Start(true)(ctx), "failed to wait for container: container wait failed")
 	client.AssertExpectations(t)
 }
 
@@ -1211,7 +1254,7 @@ func TestDockerCreateNetworkAliases(t *testing.T) {
 func TestMergeContainerConfigsKeepsNetworkAliasesFromOptions(t *testing.T) {
 	logger := logging.New(logtest.New())
 	cr := &containerReference{input: &NewContainerInput{
-		NetworkMode: "job-network", NetworkAliases: []string{"redis"}, WorkflowOptions: "--network-alias redis-primary",
+		NetworkMode: "job-network", NetworkAliases: []string{"redis"}, WorkflowOptions: "--network-alias redis-primary --network-alias redis",
 	}}
 
 	require.NoError(t, cr.mergeContainerConfigs(common.WithLogger(t.Context(), logger), &container.Config{}, &container.HostConfig{}))

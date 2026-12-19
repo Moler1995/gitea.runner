@@ -54,39 +54,35 @@ func (c *console) setOutput(w io.Writer) {
 	c.out, c.terminal = w, terminal
 }
 
-// consoleHandler is a slog.Handler writing the text format the runner has always used, so that
-// moving off logrus changes nothing a user can see: sorted key=value fields on a plain stream,
-// and a colored prefix with elapsed or full time on a terminal.
 type consoleHandler struct {
 	c     *console
-	attrs []slog.Attr
+	attrs []Attr
 }
 
-func (h *consoleHandler) Enabled(_ context.Context, level slog.Level) bool {
-	return level >= h.c.level.Level()
+func (h *consoleHandler) Enabled(_ctx context.Context, level Level) bool {
+	return level >= Level(h.c.level.Level())
 }
 
-func (h *consoleHandler) WithAttrs(attrs []slog.Attr) slog.Handler {
-	return &consoleHandler{c: h.c, attrs: append(slices.Clone(h.attrs), attrs...)}
+func (h *consoleHandler) WithAttrs(attrs []Attr) Handler {
+	return &consoleHandler{c: h.c, attrs: slices.Concat(h.attrs, attrs)}
 }
 
-// WithGroup is a no-op, as only NewSlogHandler wraps a consoleHandler and it never groups.
-func (h *consoleHandler) WithGroup(string) slog.Handler { return h }
-
-func (h *consoleHandler) Handle(_ context.Context, r slog.Record) error {
+func (h *consoleHandler) Handle(_ctx context.Context, r Record) error {
 	c := h.c
 	c.mu.Lock()
 	opts, reportCaller, terminal := c.opts, c.reportCaller, c.terminal
 	c.mu.Unlock()
 
-	data := make(map[string]any, len(h.attrs)+r.NumAttrs())
-	for _, a := range h.attrs {
-		data[a.Key] = a.Value.Resolve().Any()
+	data := make(map[string]any, len(h.attrs)+len(r.Attrs))
+	for _, attr := range h.attrs {
+		data[attr.Key] = slog.AnyValue(attr.Value).Resolve().Any()
 	}
-	r.Attrs(func(a slog.Attr) bool {
-		data[a.Key] = a.Value.Resolve().Any()
-		return true
-	})
+	for _, attr := range r.Attrs {
+		value := slog.AnyValue(attr.Value)
+		if value.Kind() != slog.KindGroup || len(value.Group()) > 0 {
+			data[attr.Key] = value.Resolve().Any()
+		}
+	}
 
 	var caller *runtime.Frame
 	if reportCaller && r.PC != 0 {
@@ -131,11 +127,11 @@ func prefixFieldClashes(data map[string]any, reportCaller bool) {
 	}
 }
 
-func printPlain(b *bytes.Buffer, opts TextOptions, r slog.Record, caller *runtime.Frame, keys []string, data map[string]any) {
+func printPlain(b *bytes.Buffer, opts TextOptions, r Record, caller *runtime.Frame, keys []string, data map[string]any) {
 	if !opts.DisableTimestamp {
 		appendKeyValue(b, "time", r.Time.Format(time.RFC3339))
 	}
-	appendKeyValue(b, "level", plainLevel(Level(r.Level)))
+	appendKeyValue(b, "level", plainLevel(r.Level))
 	if r.Message != "" {
 		appendKeyValue(b, "msg", r.Message)
 	}
@@ -161,7 +157,7 @@ func callerText(opts TextOptions, caller *runtime.Frame) (funcVal, fileVal strin
 	return caller.Function, caller.File + ":" + strconv.Itoa(caller.Line)
 }
 
-func printColored(b *bytes.Buffer, opts TextOptions, r slog.Record, caller *runtime.Frame, keys []string, data map[string]any) {
+func printColored(b *bytes.Buffer, opts TextOptions, r Record, caller *runtime.Frame, keys []string, data map[string]any) {
 	msg := strings.TrimSuffix(r.Message, "\n")
 
 	var callerStr string
@@ -180,8 +176,7 @@ func printColored(b *bytes.Buffer, opts TextOptions, r slog.Record, caller *runt
 		}
 	}
 
-	level := Level(r.Level)
-	prefix := colorize(level, strings.ToUpper(plainLevel(level))[:4])
+	prefix := colorize(r.Level, strings.ToUpper(plainLevel(r.Level))[:4])
 	switch {
 	case opts.DisableTimestamp:
 		fmt.Fprintf(b, "%s%s %-44s ", prefix, callerStr, msg)
@@ -192,7 +187,7 @@ func printColored(b *bytes.Buffer, opts TextOptions, r slog.Record, caller *runt
 	}
 	for _, k := range keys {
 		b.WriteByte(' ')
-		b.WriteString(colorize(level, k))
+		b.WriteString(colorize(r.Level, k))
 		b.WriteByte('=')
 		appendValue(b, data[k])
 	}

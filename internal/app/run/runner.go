@@ -176,7 +176,7 @@ func (r *Runner) OnIdle(ctx context.Context) {
 	// cleanup timed out (e.g. a delete stalled by an AV/EDR filter driver). They
 	// sit under the host workdir parent next to a shared tool_cache, which the name
 	// match leaves untouched. No-op when no host-mode job ever ran.
-	if hostRoot := filepath.FromSlash(r.cfg.Host.WorkdirParent); hostRoot != "" {
+	if hostRoot := r.cfg.Host.WorkdirParent; hostRoot != "" {
 		r.cleanupStaleDirs(ctx, hostRoot, isHostScratchDir)
 	}
 	r.cleanupOrphanDockerResources(ctx)
@@ -482,19 +482,16 @@ func (r *Runner) run(ctx context.Context, task *runnerv1.Task, reporter *report.
 		reporter.Logf("%s", line)
 	}
 
-	workflow, jobID, err := generateWorkflow(task)
+	plan, err := planTask(task)
 	if err != nil {
 		return err
 	}
-	r.logTaskStart(task, jobID)
+	run := plan.Stages[0].Runs[0]
+	r.logTaskStart(task, run.JobID)
 
-	plan, err := model.CombineWorkflowPlanner(workflow).PlanJob(jobID)
-	if err != nil {
-		return err
-	}
-	job := workflow.GetJob(jobID)
+	job := run.Job()
 	reporter.ResetSteps(job.Steps)
-	telemetry.SetJobName(ctx, cmp.Or(job.Name, jobID))
+	telemetry.SetJobName(ctx, cmp.Or(job.Name, run.JobID))
 
 	taskContext := task.Context.Fields
 	envs := r.cloneEnvs()
@@ -566,7 +563,7 @@ func (r *Runner) run(ctx context.Context, task *runnerv1.Task, reporter *report.
 	// is removed when the task finishes, so a leaked token stops working as
 	// soon as the job ends rather than remaining valid for the runner's
 	// lifetime.
-	cred := cacheCredential(preset, cacheURL, cmp.Or(job.CacheMode, workflow.CacheMode))
+	cred := cacheCredential(preset, cacheURL, cmp.Or(job.CacheMode, run.Workflow.CacheMode))
 	if cacheURL != "" {
 		envs["ACTIONS_CACHE_MODE"] = cred.CacheMode // @actions/cache skips what the mode forbids
 		if cred.CacheMode != "write" {
@@ -613,7 +610,7 @@ func (r *Runner) run(ctx context.Context, task *runnerv1.Task, reporter *report.
 		// On Windows, Workdir will be like "\<parent_directory>\<owner>\<repo>"
 		Workdir:           workdir,
 		BindWorkdir:       r.cfg.Container.BindWorkdir,
-		ActionCacheDir:    filepath.FromSlash(r.cfg.Host.WorkdirParent),
+		ActionCacheDir:    r.cfg.Host.WorkdirParent,
 		AllocatePTY:       r.cfg.Runner.AllocatePTY,
 		ActionOfflineMode: r.cfg.Cache.OfflineMode,
 		ActionCloneDepth:  actionCloneDepth,
@@ -861,6 +858,7 @@ func (r *Runner) CanAcceptTask(ctx context.Context) (bool, string) {
 	}
 
 	if ready, reason := checkFreeDisk(r.cfg); !ready {
+		go r.cacheHandler.Cleanup()
 		r.setHealthStatus(ready, reason)
 		return false, reason
 	}

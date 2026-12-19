@@ -90,6 +90,11 @@ func TestHostEnvironmentExecExitCode(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("uses POSIX shell")
 	}
+	t.Run("SIGTERM", func(t *testing.T) {
+		host := &HostEnvironment{StdOut: io.Discard}
+		err := host.Exec([]string{"/bin/sh", "-c", "kill -TERM $$"}, nil, "", "")(t.Context())
+		require.ErrorIs(t, err, ExitCodeError(143))
+	})
 	for name, allocatePTY := range map[string]bool{"without PTY": false, "with PTY": true} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -124,6 +129,14 @@ func TestHostEnvironmentExecExitCode(t *testing.T) {
 			})
 		})
 	}
+}
+
+func TestHostMissingWorkingDirectory(t *testing.T) {
+	host := &HostEnvironment{Path: t.TempDir(), StdOut: io.Discard}
+	err := host.Exec([]string{os.Args[0], "-test.run=^$"}, nil, "", "missing-src")(t.Context())
+	require.ErrorContains(t, err, "missing-src")
+	var pathErr *os.PathError
+	require.ErrorAs(t, err, &pathErr)
 }
 
 func TestHostEnvironmentExecDeadline(t *testing.T) {

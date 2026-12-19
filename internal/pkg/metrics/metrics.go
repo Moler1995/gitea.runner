@@ -158,7 +158,7 @@ var (
 		Namespace: Namespace,
 		Subsystem: "report",
 		Name:      "log_buffer_rows",
-		Help:      "Current number of buffered log rows awaiting send.",
+		Help:      "Log rows awaiting acknowledgement across all jobs.",
 	})
 
 	ClientErrors = prometheus.NewCounterVec(prometheus.CounterOpts{

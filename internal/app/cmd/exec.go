@@ -21,8 +21,8 @@ import (
 	"regexp"
 	"runtime"
 	"slices"
-	"strconv"
 	"strings"
+	"text/tabwriter"
 	"time"
 
 	"gitea.com/gitea/runner/act/artifactcache"
@@ -231,128 +231,55 @@ func (i *executeArgs) resolve(path string) string {
 	return path
 }
 
-func printList(out io.Writer, plan *model.Plan) {
-	type lineInfoDef struct {
-		jobID   string
-		jobName string
-		stage   string
-		wfName  string
-		wfFile  string
-		events  string
-	}
-	lineInfos := []lineInfoDef{}
-
-	header := lineInfoDef{
-		jobID:   "Job ID",
-		jobName: "Job name",
-		stage:   "Stage",
-		wfName:  "Workflow name",
-		wfFile:  "Workflow file",
-		events:  "Events",
-	}
-
+func printList(out io.Writer, plan *model.Plan) error {
+	table := tabwriter.NewWriter(out, 0, 0, 2, ' ', 0)
+	fmt.Fprintln(table, "Stage\tJob ID\tJob name\tWorkflow name\tWorkflow file\tEvents")
 	jobs := map[string]bool{}
 	duplicateJobIDs := false
-
-	jobIDMaxWidth := len(header.jobID)
-	jobNameMaxWidth := len(header.jobName)
-	stageMaxWidth := len(header.stage)
-	wfNameMaxWidth := len(header.wfName)
-	wfFileMaxWidth := len(header.wfFile)
-	eventsMaxWidth := len(header.events)
-
 	for i, stage := range plan.Stages {
-		for _, r := range stage.Runs {
-			line := lineInfoDef{
-				jobID:   r.JobID,
-				jobName: r.String(),
-				stage:   strconv.Itoa(i),
-				wfName:  r.Workflow.Name,
-				wfFile:  r.Workflow.File,
-				events:  strings.Join(r.Workflow.On(), `,`),
-			}
-			if jobs[r.JobID] {
-				duplicateJobIDs = true
-			}
-			jobs[r.JobID] = true
-			lineInfos = append(lineInfos, line)
-			jobIDMaxWidth = max(jobIDMaxWidth, len(line.jobID))
-			jobNameMaxWidth = max(jobNameMaxWidth, len(line.jobName))
-			stageMaxWidth = max(stageMaxWidth, len(line.stage))
-			wfNameMaxWidth = max(wfNameMaxWidth, len(line.wfName))
-			wfFileMaxWidth = max(wfFileMaxWidth, len(line.wfFile))
-			eventsMaxWidth = max(eventsMaxWidth, len(line.events))
+		for _, job := range stage.Runs {
+			duplicateJobIDs = duplicateJobIDs || jobs[job.JobID]
+			jobs[job.JobID] = true
+			fmt.Fprintf(table, "%d\t%s\t%s\t%s\t%s\t%s\n", i, job.JobID, job.String(),
+				job.Workflow.Name, job.Workflow.File, strings.Join(job.Workflow.On(), ","))
 		}
 	}
-
-	jobIDMaxWidth += 2
-	jobNameMaxWidth += 2
-	stageMaxWidth += 2
-	wfNameMaxWidth += 2
-	wfFileMaxWidth += 2
-
-	fmt.Fprintf(out, "%*s%*s%*s%*s%*s%*s\n",
-		-stageMaxWidth, header.stage,
-		-jobIDMaxWidth, header.jobID,
-		-jobNameMaxWidth, header.jobName,
-		-wfNameMaxWidth, header.wfName,
-		-wfFileMaxWidth, header.wfFile,
-		-eventsMaxWidth, header.events,
-	)
-	for _, line := range lineInfos {
-		fmt.Fprintf(out, "%*s%*s%*s%*s%*s%*s\n",
-			-stageMaxWidth, line.stage,
-			-jobIDMaxWidth, line.jobID,
-			-jobNameMaxWidth, line.jobName,
-			-wfNameMaxWidth, line.wfName,
-			-wfFileMaxWidth, line.wfFile,
-			-eventsMaxWidth, line.events,
-		)
-	}
-	if duplicateJobIDs {
-		fmt.Fprint(out, "\nDetected multiple jobs with the same job name, use `-W` to specify the path to the specific workflow.\n")
-	}
-}
-
-func runExecList(out io.Writer, planner model.WorkflowPlanner, execArgs *executeArgs) error {
-	// plan with filtered jobs - to be used for filtering only
-	var filterPlan *model.Plan
-
-	// Determine the event name to be filtered
-	var filterEventName string
-
-	if len(execArgs.event) > 0 {
-		logging.Infof("Using chosed event for filtering: %s", execArgs.event)
-		filterEventName = execArgs.event
-	} else if execArgs.autodetectEvent {
-		// collect all events from loaded workflows
-		events := planner.GetEvents()
-
-		if len(events) > 0 {
-			logging.Infof("Using first detected workflow event for filtering: %s", events[0])
-			filterEventName = events[0]
-		}
-	}
-
-	var err error
-	switch {
-	case execArgs.job != "":
-		logging.Infof("Preparing plan with a job: %s", execArgs.job)
-		filterPlan, err = planner.PlanJob(execArgs.job)
-	case filterEventName != "":
-		logging.Infof("Preparing plan for a event: %s", filterEventName)
-		filterPlan, err = planner.PlanEvent(filterEventName)
-	default:
-		logging.Infof("Preparing plan with all jobs")
-		filterPlan, err = planner.PlanAll()
-	}
-	if err != nil {
+	if err := table.Flush(); err != nil {
 		return err
 	}
-
-	printList(out, filterPlan)
-
+	if duplicateJobIDs {
+		_, err := fmt.Fprintln(out, "\nDetected multiple jobs with the same job ID, use `-W` to specify the workflow file.")
+		return err
+	}
 	return nil
+}
+
+func (i *executeArgs) plan(planner model.WorkflowPlanner) (*model.Plan, string, error) {
+	event := i.event
+	if event == "" && (!i.runList || i.autodetectEvent) {
+		events := planner.GetEvents()
+		if len(events) == 1 || i.autodetectEvent && len(events) > 0 {
+			event = events[0]
+		}
+		if !i.runList && event == "" {
+			event = "push"
+		}
+	}
+
+	var plan *model.Plan
+	var err error
+	switch {
+	case i.job != "":
+		logging.Infof("Planning job: %s", i.job)
+		plan, err = planner.PlanJob(i.job)
+	case event != "":
+		logging.Infof("Planning jobs for event: %s", event)
+		plan, err = planner.PlanEvent(event)
+	default:
+		logging.Info("Planning all jobs")
+		plan, err = planner.PlanAll()
+	}
+	return plan, event, err
 }
 
 func execCacheRepo(ctx context.Context, workdir string) string {
@@ -468,46 +395,12 @@ func runExec(ctx context.Context, execArgs *executeArgs) func(cmd *cobra.Command
 			return err
 		}
 
-		if execArgs.runList {
-			return runExecList(cmd.OutOrStdout(), planner, execArgs)
-		}
-
-		// plan with triggered jobs
-		var plan *model.Plan
-
-		// Determine the event name to be triggered
-		var eventName string
-
-		// collect all events from loaded workflows
-		events := planner.GetEvents()
-
-		switch {
-		case len(execArgs.event) > 0:
-			logging.Infof("Using chosed event for filtering: %s", execArgs.event)
-			eventName = execArgs.event
-		case len(events) == 1 && len(events[0]) > 0:
-			logging.Infof("Using the only detected workflow event: %s", events[0])
-			eventName = events[0]
-		case execArgs.autodetectEvent && len(events) > 0 && len(events[0]) > 0:
-			// set default event type to first event from many available
-			// this way user dont have to specify the event.
-			logging.Infof("Using first detected workflow event: %s", events[0])
-			eventName = events[0]
-		default:
-			logging.Infof("Using default workflow event: push")
-			eventName = "push"
-		}
-
-		// build the plan for this run
-		if execArgs.job != "" {
-			logging.Infof("Planning job: %s", execArgs.job)
-			plan, err = planner.PlanJob(execArgs.job)
-		} else {
-			logging.Infof("Planning jobs for event: %s", eventName)
-			plan, err = planner.PlanEvent(eventName)
-		}
+		plan, eventName, err := execArgs.plan(planner)
 		if err != nil {
 			return err
+		}
+		if execArgs.runList {
+			return printList(cmd.OutOrStdout(), plan)
 		}
 
 		maxLifetime := 3 * time.Hour

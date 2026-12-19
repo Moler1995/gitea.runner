@@ -523,15 +523,13 @@ func TestActionHasPreAndPostStep(t *testing.T) {
 	}
 	ctx := t.Context()
 
-	assert.False(t, hasPreStep(newStep(model.ActionRuns{Using: "composite", Steps: []model.Step{{Run: "true"}}}))(ctx))
-	assert.True(t, hasPreStep(newStep(model.ActionRuns{Using: "composite", Steps: []model.Step{{Run: "true"}, {Uses: "actions/cache@v4"}}}))(ctx))
+	docker := newStep(model.ActionRuns{Using: "docker"})
+	assert.False(t, hasPreStep(docker))
+	assert.False(t, hasActionHook(docker, stepStagePost))
 
-	assert.False(t, hasPreStep(newStep(model.ActionRuns{Using: "docker", Image: "Dockerfile"}))(ctx))
-	assert.False(t, hasPostStep(newStep(model.ActionRuns{Using: "docker", Image: "Dockerfile"})))
-
-	withStages := model.ActionRuns{Using: "docker", Image: "Dockerfile", PreEntrypoint: "pre.sh", PostEntrypoint: "post.sh"}
-	assert.True(t, hasPreStep(newStep(withStages))(ctx))
-	assert.True(t, hasPostStep(newStep(withStages)))
+	withStages := newStep(model.ActionRuns{Using: "docker", PreEntrypoint: "pre.sh", PostEntrypoint: "post.sh"})
+	assert.True(t, hasPreStep(withStages))
+	assert.True(t, hasActionHook(withStages, stepStagePost))
 
 	rc := &RunContext{StepResults: map[string]*model.StepResult{"ran": {Conclusion: model.StepStatusSuccess}, "skipped": {Conclusion: model.StepStatusSkipped}}}
 	composite := model.ActionRuns{Using: "composite"}
@@ -540,7 +538,9 @@ func TestActionHasPreAndPostStep(t *testing.T) {
 		return &stepActionRemote{Step: &model.Step{ID: id}, RunContext: rc, action: &model.Action{Runs: runs}, compositeSteps: &compositeSteps{actions: actions}}
 	}
 
-	assert.False(t, hasPostStep(newStep(composite)))
+	assert.False(t, hasPreStep(action("outer", composite, newStep(withPost))))
+	assert.True(t, hasPreStep(action("outer", composite, action("inner", composite, withStages))))
+	assert.False(t, hasActionHook(newStep(composite), stepStagePost))
 	assert.False(t, shouldRunPostStep(action("ran", composite, action("ran", model.ActionRuns{Using: "node24"}), action("skipped", withPost), action("unreached", withPost)))(ctx))
 	assert.True(t, shouldRunPostStep(action("ran", composite, action("ran", composite, action("ran", withPost))))(ctx))
 

@@ -94,7 +94,7 @@ func (c *caller) loadReusableWorkflow(ctx context.Context, instance, uses string
 
 func (rc *RunContext) runReusableWorkflow(ctx context.Context) error {
 	call := &caller{runContext: rc}
-	plan, err := call.loadReusableWorkflow(ctx, rc.Config.GitHubInstance, rc.Run.Job().Uses)
+	plan, err := call.loadReusableWorkflow(ctx, cmp.Or(rc.Config.GitHubInstance, rc.Config.DefaultActionURL()), rc.Run.Job().Uses)
 	if err == nil && len(plan.Stages) > 0 {
 		if err = call.resolveInputs(ctx, plan.Stages[0].Runs[0].Workflow); err == nil {
 			err = (&runnerImpl{config: rc.Config, eventJSON: rc.EventJSON, caller: call}).NewPlanExecutor(plan)(ctx)

@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"gitea.com/gitea/runner/act/common"
 	"gitea.com/gitea/runner/act/common/logging"
@@ -25,6 +26,7 @@ import (
 	"gitea.dev/actionslib/pkg/model"
 	"gitea.dev/actionslib/pkg/protocol"
 	runnerv1 "gitea.dev/actionslib/runner/v1"
+	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
@@ -46,15 +48,11 @@ type Reporter struct {
 	client  client.Client
 	clientM sync.Mutex
 
-	logOffset   int
-	logRows     []*runnerv1.LogRow
-	logReplacer *strings.Replacer
-	oldnew      []string
-
-	// lastLogBufferRows is the last value written to the ReportLogBufferRows
-	// gauge; guarded by clientM (the same lock held around each ReportLog call)
-	// so the gauge skips no-op Set calls when the buffer size is unchanged.
-	lastLogBufferRows int
+	logOffset     int
+	logRows       []*runnerv1.LogRow
+	logBatchSplit bool
+	logReplacer   *strings.Replacer
+	oldnew        []string
 
 	state        *runnerv1.TaskState
 	stateChanged bool
@@ -73,7 +71,7 @@ type Reporter struct {
 	heartbeatStop     chan struct{}
 	heartbeatStopOnce sync.Once
 
-	lastReportedAtNanos int64 // guarded by clientM
+	lastReportedAt time.Time // guarded by clientM
 
 	// Adaptive batching control
 	logReportInterval   time.Duration
@@ -318,11 +316,20 @@ func (h *reporterHandler) WithAttrs(attrs []logging.Attr) logging.Handler {
 // feeding both. Caller holds stateMu.
 func (r *Reporter) appendLogRow(row *runnerv1.LogRow) {
 	row.Content = r.mask(row.Content)
+	r.jobLog.write(row.Time.AsTime(), row.Content)
+	const maxRowBytes = 64 << 10 // Gitea's FormatLog limit
+	if len(row.Content) > maxRowBytes {
+		end := maxRowBytes
+		for !utf8.RuneStart(row.Content[end]) {
+			end--
+		}
+		row.Content = strings.Clone(row.Content[:end])
+	}
 	if step := r.currentReportedStep; step != nil {
 		r.extendStepLog(step)
 	}
 	r.logRows = append(r.logRows, row)
-	r.jobLog.write(row.Time.AsTime(), row.Content)
+	metrics.ReportLogBufferRows.Inc()
 }
 
 func (r *Reporter) extendStepLog(step *runnerv1.StepState) {
@@ -376,6 +383,10 @@ func (r *Reporter) Handle(_ context.Context, entry logging.Record) error {
 	urgentState := false
 
 	r.stateMu.Lock()
+	if r.closed {
+		r.stateMu.Unlock()
+		return nil
+	}
 
 	r.stateChanged = true
 
@@ -521,7 +532,7 @@ func (r *Reporter) runDaemonLoop() {
 	defer common.RecoverPanic(&err)
 
 	logTicker := time.NewTicker(r.logReportInterval)
-	stateTicker := time.NewTicker(r.stateReportInterval)
+	stateTimer := time.NewTimer(r.stateReportInterval)
 
 	// maxLatencyTimer ensures the first buffered log row is sent within logReportMaxLatency.
 	// Start inactive — it is armed when the first log row arrives in an empty buffer.
@@ -534,7 +545,7 @@ func (r *Reporter) runDaemonLoop() {
 	}
 
 	defer logTicker.Stop()
-	defer stateTicker.Stop()
+	defer stateTimer.Stop()
 	defer maxLatencyTimer.Stop()
 
 	for {
@@ -543,15 +554,22 @@ func (r *Reporter) runDaemonLoop() {
 			r.reportLogWithState()
 			stopLatencyTimer()
 
-		case <-stateTicker.C:
+		case <-stateTimer.C:
 			r.noteReport(metrics.LabelMethodUpdateTask, r.ReportState(false))
+			r.clientM.Lock()
+			delay := time.Until(r.lastReportedAt.Add(r.stateReportInterval))
+			r.clientM.Unlock()
+			if delay <= 0 {
+				delay = r.stateReportInterval
+			}
+			stateTimer.Reset(delay)
 
 		case <-r.logNotify:
 			r.stateMu.RLock()
-			n := len(r.logRows)
+			n, split := len(r.logRows), r.logBatchSplit
 			r.stateMu.RUnlock()
 
-			if n >= r.logBatchSize {
+			if split || n >= r.logBatchSize {
 				r.reportLogWithState()
 				stopLatencyTimer()
 			} else if !maxLatencyActive && n > 0 {
@@ -561,7 +579,8 @@ func (r *Reporter) runDaemonLoop() {
 
 		case <-r.stateNotify:
 			// Step transition or job result — flush both immediately for frontend UX.
-			r.noteReport(metrics.LabelMethodUpdateLog, r.ReportLog(false))
+			_, err := r.reportLog()
+			r.noteReport(metrics.LabelMethodUpdateLog, err)
 			r.noteReport(metrics.LabelMethodUpdateTask, r.ReportState(false))
 			stopLatencyTimer()
 
@@ -594,7 +613,7 @@ func (r *Reporter) runDaemonLoop() {
 // carries, so rows acked without a state report behind them stay unattributed, and stay
 // that way for good if the runner never reports again.
 func (r *Reporter) reportLogWithState() {
-	took, err := r.reportLog(false)
+	took, err := r.reportLog()
 	r.noteReport(metrics.LabelMethodUpdateLog, err)
 	if took {
 		r.noteReport(metrics.LabelMethodUpdateTask, r.ReportState(false))
@@ -609,7 +628,7 @@ func (r *Reporter) Logf(format string, a ...any) {
 }
 
 func (r *Reporter) logf(format string, a ...any) {
-	if !r.duringSteps() {
+	if !r.closed && !r.duringSteps() {
 		// Masked like any other row, as a caller can interpolate a secret such as a configured URL
 		// carrying credentials.
 		r.appendLogRow(&runnerv1.LogRow{Time: timestamppb.Now(), Content: fmt.Sprintf(format, a...)})
@@ -625,23 +644,25 @@ func (r *Reporter) SetOutputs(outputs map[string]string) {
 	if r.outputs == nil {
 		r.outputs = map[string]jobOutput{}
 	}
-	for k, v := range outputs {
+	for key, value := range outputs {
+		key = strings.ToValidUTF8(key, "\uFFFD")
+		value = strings.ToValidUTF8(value, "\uFFFD")
 		var reason string
 		switch {
-		case len(k) > protocol.MaxOutputKeyLength:
-			reason = fmt.Sprintf("the key is too long: %d > %d", len(k), protocol.MaxOutputKeyLength)
-		case len(v) > protocol.MaxOutputValueLength:
-			reason = fmt.Sprintf("the value is too long: %d > %d", len(v), protocol.MaxOutputValueLength)
-		case r.logReplacer.Replace(v) != v: // GitHub skips an output that may carry a secret rather than masking it
+		case len(key) > protocol.MaxOutputKeyLength:
+			reason = fmt.Sprintf("the key is too long: %d > %d", len(key), protocol.MaxOutputKeyLength)
+		case len(value) > protocol.MaxOutputValueLength:
+			reason = fmt.Sprintf("the value is too long: %d > %d", len(value), protocol.MaxOutputValueLength)
+		case r.logReplacer.Replace(value) != value: // GitHub skips an output that may carry a secret rather than masking it
 			reason = "it may contain a secret"
 		}
 		if reason != "" {
-			logging.Warnf("ignore output %q because %s", k, reason)
-			r.logf("ignore output %q because %s", k, reason)
+			logging.Warnf("ignore output %q because %s", key, reason)
+			r.logf("ignore output %q because %s", key, reason)
 			continue
 		}
-		if _, ok := r.outputs[k]; !ok {
-			r.outputs[k] = jobOutput{value: v}
+		if _, ok := r.outputs[key]; !ok {
+			r.outputs[key] = jobOutput{value: value}
 		}
 	}
 }
@@ -690,15 +711,20 @@ func (r *Reporter) Close(runErr error) error {
 		logging.Errorf("No Response from RunDaemon for %s, continue best effort", r.daemonWait)
 	}
 
-	// Separate budgets so a slow ReportLog can't starve the ReportState that
-	// carries the cancel acknowledgement.
-	err := errors.Join(
-		r.flushFinal(func() error { return r.ReportLog(true) }),
-		r.flushFinal(func() error { return r.ReportState(true) }),
-	)
+	logErr := r.flushFinal(func() error {
+		for {
+			_, more, err := r.reportLogBatch(context.WithoutCancel(r.ctx), true)
+			if err != nil || !more {
+				return err
+			}
+		}
+	})
+	err := errors.Join(logErr, r.ReportState(true))
 
 	// After the flush so a failed handover is in the file too, under stateMu so a late entry cannot race.
 	r.stateMu.Lock()
+	metrics.ReportLogBufferRows.Sub(float64(len(r.logRows)))
+	r.logRows = nil
 	trailer := fmt.Sprintf("task %d finished: %s", r.state.Id, metrics.ResultToStatusLabel(r.state.Result))
 	if err != nil {
 		trailer += fmt.Sprintf(", the final flush to Gitea failed: %v", err)
@@ -744,83 +770,99 @@ func (r *Reporter) effectiveCloseTimeout() time.Duration {
 	return r.closeTimeout
 }
 
-// rpcCtx returns the context for an outbound RPC plus a cancel func. While
-// r.ctx is alive it's used directly; once cancelled (server RESULT_CANCELLED),
-// RPCs switch to a fresh bounded context so Close()'s final flush still lands.
-func (r *Reporter) rpcCtx() (context.Context, context.CancelFunc) {
-	select {
-	case <-r.ctx.Done():
-		return context.WithTimeout(context.Background(), r.effectiveCloseTimeout())
-	default:
-		return r.ctx, func() {}
+// rpcCtx bounds an RPC by the close timeout only once r.ctx is cancelled, so a slow but live Gitea still gets the final flush.
+func (r *Reporter) rpcCtx(ctx context.Context) (context.Context, context.CancelFunc) {
+	if r.ctx.Err() != nil {
+		return context.WithTimeout(context.WithoutCancel(ctx), r.effectiveCloseTimeout())
 	}
+	return ctx, func() {}
 }
 
-func (r *Reporter) ReportLog(noMore bool) error {
-	_, err := r.reportLog(noMore)
-	return err
+func (r *Reporter) reportLog() (bool, error) {
+	acked, more, err := r.reportLogBatch(r.ctx, false)
+	if more {
+		r.notifyLog()
+	}
+	return acked, err
 }
 
-// reportLog also reports whether the server took rows it had not taken before.
-func (r *Reporter) reportLog(noMore bool) (bool, error) {
+func (r *Reporter) reportLogBatch(ctx context.Context, final bool) (acked, more bool, err error) {
 	r.clientM.Lock()
 	defer r.clientM.Unlock()
 
 	r.stateMu.RLock()
-	rows := r.logRows
+	rows, closed := r.logRows, r.closed
 	r.stateMu.RUnlock()
 
-	if !noMore && len(rows) == 0 {
-		return false, nil
+	if !final && (closed || len(rows) == 0) {
+		return false, false, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return false, false, err
 	}
 
-	rpcCtx, rpcCancel := r.rpcCtx()
-	defer rpcCancel()
+	const maxBatchBytes = 512 << 10
+	req := &runnerv1.UpdateLogRequest{TaskId: r.state.Id, Index: int64(r.logOffset), NoMore: final}
+	size := proto.Size(req)
+	for i, row := range rows {
+		size += 1 + protowire.SizeBytes(proto.Size(row))
+		if size > maxBatchBytes {
+			break
+		}
+		req.Rows = rows[:i+1]
+	}
+	split := len(req.Rows) < len(rows)
+	req.NoMore = final && !split
 
+	count, err := r.sendLogBatch(ctx, req, final)
+	r.stateMu.Lock()
+	defer r.stateMu.Unlock()
+	r.logBatchSplit = split && count > 0
+	if err != nil || count == 0 {
+		return false, false, err
+	}
+	clear(r.logRows[:count])
+	r.logRows = r.logRows[count:]
+	r.logOffset += count
+	metrics.ReportLogBufferRows.Sub(float64(count))
+	if len(r.logRows) == 0 {
+		r.logRows = nil
+	}
+	return true, r.logRows != nil, nil
+}
+
+func (r *Reporter) sendLogBatch(ctx context.Context, req *runnerv1.UpdateLogRequest, final bool) (int, error) {
+	ctx, cancel := r.rpcCtx(ctx)
+	defer cancel()
 	start := time.Now()
-	resp, err := r.client.UpdateLog(rpcCtx, &runnerv1.UpdateLogRequest{
-		TaskId: r.state.Id,
-		Index:  int64(r.logOffset),
-		Rows:   rows,
-		NoMore: noMore,
-	})
+	resp, err := r.client.UpdateLog(ctx, req)
 	metrics.ReportLogDuration.Observe(time.Since(start).Seconds())
 	if err != nil {
 		metrics.ReportLogTotal.WithLabelValues(metrics.LabelResultError).Inc()
 		metrics.ClientErrors.WithLabelValues(metrics.LabelMethodUpdateLog, connect.CodeOf(err).String()).Inc()
-		return false, err
+		return 0, err
 	}
 	metrics.ReportLogTotal.WithLabelValues(metrics.LabelResultSuccess).Inc()
 
-	ack := int(resp.AckIndex)
-	if ack < r.logOffset {
-		return false, errors.New("submitted logs are lost")
+	if resp.AckIndex < req.Index {
+		return 0, errors.New("submitted logs are lost")
 	}
-
-	r.stateMu.Lock()
-	submitted := r.logOffset + len(rows)
-	// A server can ack beyond what it was sent; clamp to stay within the buffer.
-	ack = min(ack, submitted)
-	took := ack > r.logOffset
-	r.logRows = r.logRows[ack-r.logOffset:]
-	r.logOffset = ack
-	remaining := len(r.logRows)
-	r.stateMu.Unlock()
-	if remaining != r.lastLogBufferRows {
-		metrics.ReportLogBufferRows.Set(float64(remaining))
-		r.lastLogBufferRows = remaining
+	if final && resp.AckIndex == req.Index && len(req.Rows) > 0 {
+		return 0, errors.New("not all logs are submitted")
 	}
-
-	if noMore && ack < submitted {
-		return took, errors.New("not all logs are submitted")
-	}
-
-	return took, nil
+	return int(min(resp.AckIndex-req.Index, int64(len(req.Rows)))), nil
 }
 
 // ReportState only reports the job result if reportResult is true
 // RunDaemon never reports results even if result is set
 func (r *Reporter) ReportState(reportResult bool) error {
+	if reportResult {
+		return r.flushFinal(func() error { return r.reportState(context.WithoutCancel(r.ctx), true) })
+	}
+	return r.reportState(r.ctx, false)
+}
+
+func (r *Reporter) reportState(ctx context.Context, reportResult bool) error {
 	r.clientM.Lock()
 	defer r.clientM.Unlock()
 
@@ -837,10 +879,9 @@ func (r *Reporter) ReportState(reportResult bool) error {
 	// below so a log record handled during UpdateTask isn't silently lost.
 	// Heartbeat at stateReportInterval even when nothing changed, so the server
 	// doesn't time out long-running silent jobs as orphaned (#826).
-	last := r.lastReportedAtNanos
-	withinHeartbeatInterval := last != 0 && time.Since(time.Unix(0, last)) < r.stateReportInterval
+	heartbeatDue := time.Since(r.lastReportedAt) >= r.stateReportInterval
 	r.stateMu.Lock()
-	if !reportResult && !r.stateChanged && len(outputs) == 0 && withinHeartbeatInterval {
+	if !reportResult && (r.closed || ctx.Err() != nil || !r.stateChanged && len(outputs) == 0 && !heartbeatDue) {
 		r.stateMu.Unlock()
 		return nil
 	}
@@ -852,7 +893,7 @@ func (r *Reporter) ReportState(reportResult bool) error {
 		state.Result = runnerv1.Result_RESULT_UNSPECIFIED
 	}
 
-	rpcCtx, rpcCancel := r.rpcCtx()
+	rpcCtx, rpcCancel := r.rpcCtx(ctx)
 	defer rpcCancel()
 
 	start := time.Now()
@@ -870,7 +911,7 @@ func (r *Reporter) ReportState(reportResult bool) error {
 		return err
 	}
 	metrics.ReportStateTotal.WithLabelValues(metrics.LabelResultSuccess).Inc()
-	r.lastReportedAtNanos = time.Now().UnixNano()
+	r.lastReportedAt = start
 
 	var noSent []string
 	r.outputsMu.Lock()
@@ -940,7 +981,7 @@ func logRow(entry logging.Record) *runnerv1.LogRow {
 
 // mask repairs the content first, so a secret the repair itself spells out is still caught.
 func (r *Reporter) mask(content string) string {
-	return runner.MaskLog(strings.ToValidUTF8(content, "?"), r.logReplacer)
+	return runner.MaskLog(strings.ToValidUTF8(content, "\uFFFD"), r.logReplacer)
 }
 
 // AddMask deliberately leaves the process-wide masker alone. Its entries come from every live
@@ -950,5 +991,8 @@ func (r *Reporter) AddMask(msg string) {
 	r.stateMu.Lock()
 	defer r.stateMu.Unlock()
 	r.oldnew = runner.AppendSecretMasker(r.oldnew, msg)
+	if repaired := strings.ToValidUTF8(msg, "\uFFFD"); repaired != msg {
+		r.oldnew = runner.AppendSecretMasker(r.oldnew, repaired)
+	}
 	r.logReplacer = runner.NewSecretReplacer(r.oldnew)
 }

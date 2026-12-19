@@ -41,7 +41,6 @@ type cliRunner struct {
 	repo    string
 	bin     string
 	cfgFile string
-	dir     string
 }
 
 // newCLIRunner registers the built binary against a fresh repo with a single docker label.
@@ -70,7 +69,7 @@ func newCLIRunner(t *testing.T, label, extraRunnerConfig string) *cliRunner {
 container:
   network: %s
 `, filepath.Join(dir, ".runner"), extraRunnerConfig, filepath.Join(dir, "cache"), fixture.network)
-	c := &cliRunner{api: api, repo: repo, bin: bin, cfgFile: filepath.Join(dir, "config.yaml"), dir: dir}
+	c := &cliRunner{api: api, repo: repo, bin: bin, cfgFile: filepath.Join(dir, "config.yaml")}
 	if err := os.WriteFile(c.cfgFile, []byte(cfg), 0o600); err != nil {
 		t.Fatalf("write config: %v", err)
 	}

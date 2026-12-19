@@ -101,56 +101,58 @@ func (out *hashFilesOutput) Write(data []byte) (int, error) {
 
 func getHashFilesFunction(ctx context.Context, rc *RunContext) func(v []reflect.Value) (any, error) {
 	return func(v []reflect.Value) (any, error) {
-		if rc.JobContainer != nil {
-			name := "workflow/hashfiles/index.js"
-			patterns := []string{}
-			followSymlink := false
+		if rc.JobContainer == nil {
+			return "", nil
+		}
 
-			for i, p := range v {
-				s := exprparser.CoerceToString(p)
-				if i == 0 && strings.HasPrefix(s, "--") {
-					if strings.EqualFold(s, "--follow-symbolic-links") {
-						followSymlink = true
-						continue
-					}
-					return "", fmt.Errorf("invalid glob option %s, available option: '--follow-symbolic-links'", s)
-				}
-				patterns = append(patterns, s)
-			}
-			env := map[string]string{}
-			maps.Copy(env, rc.Env)
-			env["patterns"] = strings.Join(patterns, "\n")
-			if followSymlink {
-				env["followSymbolicLinks"] = "true"
-			}
-			node := rc.node(ctx)
-			timeoutCtx, cancel := context.WithTimeout(ctx, 120*time.Second)
-			defer cancel()
+		name := "workflow/hashfiles/index.js"
+		patterns := []string{}
+		followSymlink := false
 
-			var hout, herr hashFilesOutput
-			stdout, stderr := rc.JobContainer.ReplaceLogWriter(&hout, &herr)
-			defer rc.JobContainer.ReplaceLogWriter(stdout, stderr)
-			err := rc.JobContainer.Copy(rc.JobContainer.GetActPath(), &container.FileEntry{
-				Name: name,
-				Mode: 0o644,
-				Body: hashfiles,
-			}).Then(rc.JobContainer.Exec([]string{node, container.JoinPath(rc.JobContainer.GetActPath(), name)}, env, "", ""))(timeoutCtx)
-			switch {
-			case err == nil:
-			case ctx.Err() != nil:
-				return "", ctx.Err()
-			case timeoutCtx.Err() != nil || errors.Is(err, context.DeadlineExceeded):
-				return "", fmt.Errorf("hashFiles('%s') couldn't finish within 120 seconds", expressionStringEscape(strings.Join(patterns, ", ")))
-			case hashFilesNodeMissing(err):
-				common.Logger(ctx).With(rawOutputField, true).Warnf("##[warning]hashFiles could not run because node is unavailable in the job environment. Returning an empty string.")
-				return "", nil
-			default:
-				return "", fmt.Errorf("hashFiles('%s') failed. Fail to hash files under directory '%s'", expressionStringEscape(strings.Join(patterns, ", ")), rc.githubWorkspace())
-			}
-			for _, line := range []hashFilesOutput{hout, herr} {
-				if match := hashFilesMarker.FindSubmatch(line); match != nil {
-					return string(match[1]), nil
+		for i, p := range v {
+			s := exprparser.CoerceToString(p)
+			if i == 0 && strings.HasPrefix(s, "--") {
+				if strings.EqualFold(s, "--follow-symbolic-links") {
+					followSymlink = true
+					continue
 				}
+				return "", fmt.Errorf("invalid glob option %s, available option: '--follow-symbolic-links'", s)
+			}
+			patterns = append(patterns, s)
+		}
+		env := maps.Clone(rc.Env)
+		maps.DeleteFunc(env, func(key, _value string) bool { return strings.EqualFold(key, "NODE_OPTIONS") }) // a job preload must not break the helper
+		env["patterns"] = strings.Join(patterns, "\n")
+		if followSymlink {
+			env["followSymbolicLinks"] = "true"
+		}
+		node := rc.node(ctx)
+		timeoutCtx, cancel := context.WithTimeout(ctx, 120*time.Second)
+		defer cancel()
+
+		var hout, herr hashFilesOutput
+		stdout, stderr := rc.JobContainer.ReplaceLogWriter(&hout, &herr)
+		defer rc.JobContainer.ReplaceLogWriter(stdout, stderr)
+		err := rc.JobContainer.Copy(rc.JobContainer.GetActPath(), &container.FileEntry{
+			Name: name,
+			Mode: 0o644,
+			Body: hashfiles,
+		}).Then(rc.JobContainer.Exec([]string{node, container.JoinPath(rc.JobContainer.GetActPath(), name)}, env, "", ""))(timeoutCtx)
+		switch {
+		case err == nil:
+		case ctx.Err() != nil:
+			return "", ctx.Err()
+		case timeoutCtx.Err() != nil || errors.Is(err, context.DeadlineExceeded):
+			return "", fmt.Errorf("hashFiles('%s') couldn't finish within 120 seconds", expressionStringEscape(strings.Join(patterns, ", ")))
+		case hashFilesNodeMissing(err):
+			common.Logger(ctx).With(rawOutputField, true).Warnf("##[warning]hashFiles could not run because node is unavailable in the job environment. Returning an empty string.")
+			return "", nil
+		default:
+			return "", fmt.Errorf("hashFiles('%s') failed. Fail to hash files under directory '%s'", expressionStringEscape(strings.Join(patterns, ", ")), rc.githubWorkspace())
+		}
+		for _, line := range []hashFilesOutput{hout, herr} {
+			if match := hashFilesMarker.FindSubmatch(line); match != nil {
+				return string(match[1]), nil
 			}
 		}
 		return "", nil
@@ -195,6 +197,20 @@ func (ee expressionEvaluator) EvaluateYamlNode(ctx context.Context, node *yaml.N
 
 func (ee expressionEvaluator) Interpolate(ctx context.Context, in string) (string, error) {
 	return ee.shared(ctx).Interpolate(in)
+}
+
+func (ee expressionEvaluator) continueOnError(ctx context.Context, expr string) (bool, error) {
+	if expr = strings.TrimSpace(expr); !strings.Contains(expr, "${{") {
+		expr = "${{ " + expr + " }}"
+	}
+	value, err := ee.shared(ctx).EvaluateScalar(expr)
+	if err != nil {
+		return false, fmt.Errorf("continue-on-error expression %q evaluation failed: %w", expr, err)
+	}
+	if text, ok := value.(string); ok && strings.EqualFold(text, "false") {
+		return false, nil
+	}
+	return exprparser.IsTruthy(value), nil
 }
 
 // InterpolateName keeps the source text of a job or step name that cannot be evaluated, as GitHub does.

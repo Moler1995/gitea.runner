@@ -19,7 +19,7 @@ import (
 	"gitea.dev/actionslib/pkg/model"
 )
 
-func (rc *RunContext) setCompositeActionEnv(stepEnv, inputs map[string]string) {
+func (rc *RunContext) setCompositeActionEnv(ctx context.Context, stepEnv, inputs map[string]string) {
 	isInput := func(key, _value string) bool { return strings.HasPrefix(key, "INPUT_") }
 	env := maps.Clone(stepEnv)
 	maps.DeleteFunc(env, isInput)
@@ -28,6 +28,7 @@ func (rc *RunContext) setCompositeActionEnv(stepEnv, inputs map[string]string) {
 	}
 	rc.setActionEnv(env)
 	maps.DeleteFunc(rc.Env, isInput)
+	rc.ExprEval = rc.NewExpressionEvaluator(ctx)
 }
 
 func newCompositeRunContext(ctx context.Context, parent *RunContext, step actionStep, actionPath string, inputs map[string]string) *RunContext {
@@ -64,8 +65,7 @@ func newCompositeRunContext(ctx context.Context, parent *RunContext, step action
 		jobTotal:      parent.jobTotal,
 		runtimeToken:  parent.runtimeToken,
 	}
-	compositerc.setCompositeActionEnv(*step.getEnv(), inputs)
-	compositerc.ExprEval = compositerc.NewExpressionEvaluator(ctx)
+	compositerc.setCompositeActionEnv(ctx, *step.getEnv(), inputs)
 
 	return compositerc
 }
@@ -74,7 +74,13 @@ func execAsComposite(ctx context.Context, step actionStep, inputs map[string]str
 	compositeRC := step.getCompositeRunContext(ctx, inputs)
 	ctx = WithCompositeLogger(ctx, &compositeRC.Masks)
 	rc := step.getRunContext()
-	err := step.getCompositeSteps().main(ctx)
+	steps := step.getCompositeSteps()
+	if _, local := step.(*stepActionLocal); local {
+		if err := steps.prepare(ctx); err != nil {
+			return err
+		}
+	}
+	err := steps.main(ctx)
 
 	// Map outputs from composite RunContext to job RunContext
 	eval := compositeRC.NewExpressionEvaluator(ctx)
@@ -104,6 +110,7 @@ func execAsComposite(ctx context.Context, step actionStep, inputs map[string]str
 
 type compositeSteps struct {
 	actions []actionStep
+	prepare common.Executor
 	pre     common.Executor
 	main    common.Executor
 	post    common.Executor
@@ -111,7 +118,7 @@ type compositeSteps struct {
 
 func invalidCompositeSteps(err error) *compositeSteps {
 	fail := common.NewErrorExecutor(err)
-	return &compositeSteps{pre: fail, main: fail}
+	return &compositeSteps{prepare: fail, pre: fail, main: fail}
 }
 
 func numberStep(step *model.Step, number int, ids []string) []string {
@@ -142,8 +149,7 @@ func (rc *RunContext) compositeExecutor(action *model.Action) *compositeSteps {
 		}
 	}
 
-	steps := make([]common.Executor, 0)
-	preSteps := make([]common.Executor, 0)
+	var prepareSteps, preSteps, steps []common.Executor
 	var actions []actionStep
 	var postExecutor common.Executor
 
@@ -159,6 +165,9 @@ func (rc *RunContext) compositeExecutor(action *model.Action) *compositeSteps {
 
 		if child, ok := step.(actionStep); ok {
 			actions = append(actions, child)
+		}
+		if preparer, ok := step.(actionPreparer); ok && !strings.Contains(stepModel.Uses, "${{") { // an interpolated uses may need composite inputs from earlier steps
+			prepareSteps = append(prepareSteps, preparer.prepareActionExecutor())
 		}
 		stepID := step.getStepModel().ID
 		preSteps = append(preSteps, newCompositeStepLogExecutor(rc.newCompositeCommandExecutor(step.pre()), stepID))
@@ -180,6 +189,7 @@ func (rc *RunContext) compositeExecutor(action *model.Action) *compositeSteps {
 	preSteps = append(preSteps, common.JobError)
 	return &compositeSteps{
 		actions: actions,
+		prepare: common.NewPipelineExecutor(prepareSteps...),
 		pre: func(ctx context.Context) error {
 			return common.NewPipelineExecutor(preSteps...)(common.WithJobErrorContainer(ctx))
 		},

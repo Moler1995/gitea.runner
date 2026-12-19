@@ -640,10 +640,33 @@ func TestRunContextValidVolumes(t *testing.T) {
 	rc.JobContainer = hostEnv
 	rc.Config.BindWorkdir = false
 	rc.Config.SharedToolCache = true
+	rc.Config.ContainerVolumes = []string{"my-vol:/data"}
 	binds, mounts, _ := rc.GetBindsAndMounts(t.Context())
-	assert.Subset(t, binds, []string{hostEnv.Path + ":" + hostEnv.Path, hostEnv.GetActPath() + ":" + hostEnv.GetActPath()})
-	assert.Contains(t, mounts, sharedToolCacheVolume)
+	assert.ElementsMatch(t, []string{
+		"my-vol:/data", "/var/run/docker.sock:/var/run/docker.sock",
+		hostEnv.Path + ":" + hostEnv.Path, hostEnv.GetActPath() + ":" + hostEnv.GetActPath(),
+	}, binds)
+	assert.Equal(t, map[string]string{sharedToolCacheVolume: container.DefaultToolCache}, mounts)
 	assert.Equal(t, binds, container.SanitizeBinds(t.Context(), rc.validVolumes(), binds))
+}
+
+func TestCommandLogStreams(t *testing.T) {
+	job := &hashFilesContainer{}
+	outputs := map[string]string{}
+	rc := &RunContext{
+		Config:       &Config{},
+		JobContainer: job,
+		CurrentStep:  "step",
+		StepResults:  map[string]*model.StepResult{"step": {Outputs: outputs}},
+	}
+	require.NoError(t, rc.withCommandLogWriter(t.Context(), func(_ctx context.Context) error {
+		_, _ = io.WriteString(job.stderr, "progress")
+		_, _ = io.WriteString(job.stdout, "::set-output name=tag::v1\n::stop-commands::pause\n")
+		_, _ = io.WriteString(job.stderr, "\n::set-output name=tag::ignored\n::pause::\n::set-output name=err::a")
+		_, _ = io.WriteString(job.stdout, "::set-output name=out::b")
+		return nil
+	}))
+	assert.Equal(t, map[string]string{"tag": "v1", "err": "a", "out": "b"}, outputs)
 }
 
 func TestCleanupJobResourcesCleansServicesWithoutJobContainer(t *testing.T) {
@@ -1282,13 +1305,6 @@ func TestRunContextEnvCaseSensitivity(t *testing.T) {
 			}
 		})
 	}
-}
-
-func TestSetActionEnvRefreshesInputs(t *testing.T) {
-	rc := &RunContext{}
-	rc.setActionEnv(map[string]string{"INPUT_MSG": "pre"})
-	rc.setActionEnv(map[string]string{"INPUT_MSG": "main"})
-	assert.Equal(t, map[string]any{"msg": "main"}, rc.actionInputs)
 }
 
 func TestCreateContainerNameBoundedForLongMatrixInput(t *testing.T) {

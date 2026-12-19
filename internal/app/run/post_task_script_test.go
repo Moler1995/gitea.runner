@@ -33,16 +33,20 @@ func TestRunPostTaskScriptSkippedWhenEmpty(t *testing.T) {
 	})
 }
 
-func TestRunPostTaskScriptNonZeroExitDoesNotPanic(t *testing.T) {
+func TestScriptFailure(t *testing.T) {
 	hook := logtest.SetDefault(t)
 	dir := t.TempDir()
 	scriptPath := filepath.Join(dir, "fail.sh")
-	script := "#!/bin/sh\nexit 2\n"
+	script := "#!/bin/sh\nprintf partial >&2\nexit 2\n"
 	if runtime.GOOS == "windows" {
 		scriptPath = filepath.Join(dir, "fail.cmd")
-		script = "@exit /b 2\r\n"
+		script = "@echo off\r\n<nul set /p \"=partial\" >&2\r\nexit /b 2\r\n"
 	}
 	require.NoError(t, os.WriteFile(scriptPath, []byte(script), 0o700))
+
+	require.EqualError(t, executeHealthCheck(t.Context(), scriptPath, time.Minute, nil), "exited with code 2")
+	require.NotNil(t, hook.LastRecord())
+	assert.Equal(t, "health check: partial", hook.LastRecord().Message)
 
 	cfg, err := config.LoadDefault("")
 	require.NoError(t, err)
@@ -53,11 +57,11 @@ func TestRunPostTaskScriptNonZeroExitDoesNotPanic(t *testing.T) {
 	task := &runnerv1.Task{Id: 1, Context: &structpb.Struct{}}
 	reporter := report.NewReporter(t.Context(), nil, nil, task, cfg)
 
-	require.NotPanics(t, func() {
-		r.runPostTaskScript(t.Context(), reporter, task, "/workspace/owner/repo")
-	})
-	require.NotNil(t, hook.LastRecord())
-	assert.Contains(t, hook.LastRecord().Message, "exited with code 2")
+	r.runPostTaskScript(t.Context(), reporter, task, "/workspace/owner/repo")
+	records := hook.AllRecords()
+	require.GreaterOrEqual(t, len(records), 2)
+	assert.Equal(t, "post-task script stderr: partial", records[len(records)-2].Message)
+	assert.Contains(t, records[len(records)-1].Message, "exited with code 2")
 }
 
 func TestPostTaskScriptContextUsesFullTimeout(t *testing.T) {

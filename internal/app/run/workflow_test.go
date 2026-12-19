@@ -6,18 +6,19 @@ package run
 import (
 	"testing"
 
+	"gitea.dev/actionslib/pkg/exprparser"
 	"gitea.dev/actionslib/pkg/model"
 	runnerv1 "gitea.dev/actionslib/runner/v1"
 	"github.com/stretchr/testify/require"
 	"go.yaml.in/yaml/v4"
 )
 
-func Test_generateWorkflow(t *testing.T) {
+func TestPlanTask(t *testing.T) {
 	tests := []struct {
 		name    string
 		payload string
 		needs   map[string]*runnerv1.TaskNeed
-		assert  func(t *testing.T, wf *model.Workflow)
+		assert  func(t *testing.T, run *model.Run)
 		jobID   string
 		wantErr string
 	}{
@@ -50,8 +51,8 @@ jobs:
 					Result: runnerv1.Result_RESULT_SUCCESS,
 				},
 			},
-			assert: func(t *testing.T, wf *model.Workflow) {
-				require.Equal(t, []string{"job1", "job2"}, wf.GetJob("job9").Needs())
+			assert: func(t *testing.T, run *model.Run) {
+				require.Equal(t, []string{"job1", "job2"}, run.Job().Needs())
 			},
 			jobID: "job9",
 		},
@@ -68,9 +69,8 @@ jobs:
       - uses: actions/checkout@v3
       - run: echo "hello"
 `,
-			needs: map[string]*runnerv1.TaskNeed{},
-			assert: func(t *testing.T, wf *model.Workflow) {
-				job := wf.GetJob("test")
+			assert: func(t *testing.T, run *model.Run) {
+				job := run.Job()
 				require.Equal(t, []string{}, job.Needs())
 				require.Len(t, job.Steps, 2)
 			},
@@ -105,11 +105,11 @@ jobs:
 					Result:  runnerv1.Result_RESULT_FAILURE,
 				},
 			},
-			assert: func(t *testing.T, wf *model.Workflow) {
-				job := wf.GetJob("deploy")
-				require.Equal(t, []string{"build", "lint", "test"}, job.Needs())
-				require.Equal(t, "80%", wf.Jobs["test"].Outputs["coverage"])
-				require.Equal(t, "failure", wf.Jobs["lint"].Result)
+			assert: func(t *testing.T, run *model.Run) {
+				require.Equal(t, []string{"build", "lint", "test"}, run.Job().Needs())
+				needs := exprparser.NeedsContext(run)
+				require.Equal(t, "80%", needs["test"].Outputs["coverage"])
+				require.Equal(t, "failure", needs["lint"].Result)
 			},
 			jobID: "deploy",
 		},
@@ -140,12 +140,11 @@ jobs:
       - run: npm ci
       - run: npm run build
 `,
-			needs: map[string]*runnerv1.TaskNeed{},
-			assert: func(t *testing.T, wf *model.Workflow) {
-				require.Equal(t, "Complex workflow", wf.Name)
-				require.Equal(t, "production", wf.Env["NODE_ENV"])
-				require.Equal(t, "true", wf.Env["CI"])
-				require.Len(t, wf.GetJob("build").Steps, 4)
+			assert: func(t *testing.T, run *model.Run) {
+				require.Equal(t, "Complex workflow", run.Workflow.Name)
+				require.Equal(t, "production", run.Workflow.Env["NODE_ENV"])
+				require.Equal(t, "true", run.Workflow.Env["CI"])
+				require.Len(t, run.Job().Steps, 4)
 			},
 			jobID: "build",
 		},
@@ -167,9 +166,8 @@ jobs:
       - uses: actions/checkout@v3
       - run: npm test
 `,
-			needs: map[string]*runnerv1.TaskNeed{},
-			assert: func(t *testing.T, wf *model.Workflow) {
-				job := wf.GetJob("integration")
+			assert: func(t *testing.T, run *model.Run) {
+				job := run.Job()
 				require.Equal(t, "node:18", job.Container().Image)
 				require.Equal(t, "postgres:15", job.Services["postgres"].Image)
 			},
@@ -191,9 +189,8 @@ jobs:
       - uses: actions/checkout@v3
       - run: go test ./...
 `,
-			needs: map[string]*runnerv1.TaskNeed{},
-			assert: func(t *testing.T, wf *model.Workflow) {
-				matrixes, err := wf.GetJob("test").GetMatrixes()
+			assert: func(t *testing.T, run *model.Run) {
+				matrixes, err := run.Job().GetMatrixes()
 				require.NoError(t, err)
 				require.Len(t, matrixes, 2)
 			},
@@ -202,12 +199,17 @@ jobs:
 		{
 			name:    "special yaml characters in values",
 			payload: "name: \"Special: characters & test\"\non: push\n\njobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n      - run: 'echo \"hello: world\"'\n      - run: 'echo \"quotes & ampersands\"'\n      - run: |\n          echo \"multiline\"\n          echo \"script\"\n",
-			needs:   map[string]*runnerv1.TaskNeed{},
-			assert: func(t *testing.T, wf *model.Workflow) {
-				require.Equal(t, "Special: characters & test", wf.Name)
-				require.Len(t, wf.GetJob("test").Steps, 3)
+			assert: func(t *testing.T, run *model.Run) {
+				require.Equal(t, "Special: characters & test", run.Workflow.Name)
+				require.Len(t, run.Job().Steps, 3)
 			},
 			jobID: "test",
+		},
+		{
+			name:    "self dependency",
+			payload: "jobs: {test: {runs-on: ubuntu-latest}}",
+			needs:   map[string]*runnerv1.TaskNeed{"test": {}},
+			wantErr: "unable to build dependency graph",
 		},
 		{
 			name:    "empty job",
@@ -226,20 +228,22 @@ jobs:
     - run: echo "ok"
      bad-indent: true
 `,
-			needs:   map[string]*runnerv1.TaskNeed{},
 			wantErr: "yaml",
 		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got, got1, err := generateWorkflow(&runnerv1.Task{WorkflowPayload: []byte(tt.payload), Needs: tt.needs})
+			plan, err := planTask(&runnerv1.Task{WorkflowPayload: []byte(tt.payload), Needs: tt.needs})
 			if tt.wantErr != "" {
 				require.ErrorContains(t, err, tt.wantErr)
 				return
 			}
 			require.NoError(t, err)
-			tt.assert(t, got)
-			require.Equal(t, tt.jobID, got1)
+			require.Len(t, plan.Stages, 1)
+			require.Len(t, plan.Stages[0].Runs, 1)
+			run := plan.Stages[0].Runs[0]
+			require.Equal(t, tt.jobID, run.JobID)
+			tt.assert(t, run)
 		})
 	}
 }

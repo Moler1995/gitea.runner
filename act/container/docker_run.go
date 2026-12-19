@@ -81,18 +81,17 @@ func (cr *containerReference) Start(attach bool) common.Executor {
 			common.NewPipelineExecutor(
 				cr.connect(),
 				cr.find(),
-				cr.attach().IfBool(attach),
-				cr.start(),
-				cr.wait().IfBool(attach),
 				func(ctx context.Context) error {
+					if attach {
+						return cr.startAttached(ctx)
+					}
+					if err := cr.start(ctx); err != nil || cr.input.WorkingDir == "" {
+						return err
+					}
 					var wg sync.WaitGroup
-					wg.Go(func() { _ = cr.tryReadID("-u", func(id int) { cr.UID = id })(ctx) })
-					_ = cr.tryReadID("-g", func(id int) { cr.GID = id })(ctx)
+					wg.Go(func() { cr.UID = cr.readID(ctx, "-u") })
+					cr.GID = cr.readID(ctx, "-g")
 					wg.Wait()
-					return nil
-				},
-				func(ctx context.Context) error {
-					// If this fails, then folders have wrong permissions on non root container
 					if cr.UID != 0 || cr.GID != 0 {
 						_ = cr.Exec([]string{"chown", "-R", fmt.Sprintf("%d:%d", cr.UID, cr.GID), cr.input.WorkingDir}, nil, "0", "")(ctx)
 					}
@@ -411,17 +410,13 @@ func (cr *containerReference) ReplaceLogWriter(stdout, stderr io.Writer) (io.Wri
 }
 
 type containerReference struct {
-	cli        client.APIClient
-	id         string
-	input      *NewContainerInput
-	pullPolicy string
-	daemonOS   string
-	UID        int
-	GID        int
-	// attachDone is closed by the attach() streaming goroutine once it has
-	// drained and flushed the container's output. wait() blocks on it so the
-	// tail of the log lands before the step proceeds.
-	attachDone     chan struct{}
+	cli            client.APIClient
+	id             string
+	input          *NewContainerInput
+	pullPolicy     string
+	daemonOS       string
+	UID            int
+	GID            int
 	containerEnv   map[string]string // fixed at creation, cached by inspect for containerEnvID
 	containerEnvID string
 	LinuxContainerEnvironmentExtensions
@@ -613,17 +608,21 @@ func (cr *containerReference) waitForRemoval(ctx context.Context, idOrName strin
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 
-	waitResult := cr.cli.ContainerWait(ctx, idOrName, client.ContainerWaitOptions{
+	_, err := waitForContainer(cr.cli.ContainerWait(ctx, idOrName, client.ContainerWaitOptions{
 		Condition: container.WaitConditionRemoved,
-	})
+	}))
+	return err
+}
+
+func waitForContainer(waitResult client.ContainerWaitResult) (int64, error) {
 	select {
 	case result := <-waitResult.Result:
 		if result.Error != nil {
-			return errors.New(result.Error.Message)
+			return 0, errors.New(result.Error.Message)
 		}
-		return nil
+		return result.StatusCode, nil
 	case err := <-waitResult.Error:
-		return err
+		return 0, err
 	}
 }
 
@@ -893,37 +892,34 @@ func (cr *containerReference) exec(cmd []string, env map[string]string, user, wo
 	}
 }
 
-func (cr *containerReference) tryReadID(opt string, cbk func(id int)) common.Executor {
-	return func(ctx context.Context) error {
-		idResp, err := cr.cli.ExecCreate(ctx, cr.id, client.ExecCreateOptions{
-			Cmd:          []string{"id", opt},
-			AttachStdout: true,
-			AttachStderr: true,
-		})
-		if err != nil {
-			return nil
-		}
+var idOutput = regexp.MustCompile(`\d+\n`)
 
-		resp, err := cr.cli.ExecAttach(ctx, idResp.ID, client.ExecAttachOptions{})
-		if err != nil {
-			return nil
-		}
-		defer resp.Close()
-		defer context.AfterFunc(ctx, resp.Close)()
-
-		sid, err := resp.Reader.ReadSlice('\n')
-		if err != nil {
-			return nil
-		}
-		found := regexp.MustCompile(`\d+\n`).Find(sid)
-		id, err := strconv.ParseInt(string(bytes.TrimSpace(found)), 10, 32)
-		if err != nil {
-			return nil
-		}
-		cbk(int(id))
-
-		return nil
+func (cr *containerReference) readID(ctx context.Context, opt string) int {
+	idResp, err := cr.cli.ExecCreate(ctx, cr.id, client.ExecCreateOptions{
+		Cmd:          []string{"id", opt},
+		AttachStdout: true,
+		AttachStderr: true,
+	})
+	if err != nil {
+		return 0
 	}
+
+	resp, err := cr.cli.ExecAttach(ctx, idResp.ID, client.ExecAttachOptions{})
+	if err != nil {
+		return 0
+	}
+	defer resp.Close()
+	defer context.AfterFunc(ctx, resp.Close)()
+
+	line, err := resp.Reader.ReadSlice('\n')
+	if err != nil {
+		return 0
+	}
+	id, err := strconv.ParseInt(string(bytes.TrimSpace(idOutput.Find(line))), 10, 32)
+	if err != nil {
+		return 0
+	}
+	return int(id)
 }
 
 func (cr *containerReference) waitForCommand(ctx context.Context, resp client.HijackedResponse) error {
@@ -1031,88 +1027,68 @@ func (cr *containerReference) upload(ctx context.Context, dstPath string, conten
 	return nil
 }
 
-func (cr *containerReference) attach() common.Executor {
-	return func(ctx context.Context) error {
-		tty, err := cr.containerTTY(ctx)
-		if err != nil {
-			return err
-		}
-		out, err := cr.cli.ContainerAttach(ctx, cr.id, client.ContainerAttachOptions{
-			Stream: true,
-			Stdout: true,
-			Stderr: true,
-		})
-		if err != nil {
-			return fmt.Errorf("failed to attach to container: %w", err)
-		}
-		done := make(chan struct{})
-		cr.attachDone = done
-		stopClose := context.AfterFunc(ctx, out.Close)
-		go func() {
-			defer close(done)
-			defer out.Close()
-			defer stopClose()
-			if copyErr := cr.copyOutput(out.Reader, tty); copyErr != nil && ctx.Err() == nil {
-				common.Logger(ctx).Error(copyErr)
-			}
-		}()
-		return nil
+func (cr *containerReference) start(ctx context.Context) error {
+	logger := common.Logger(ctx)
+	logger.Debugf("Starting container: %v", cr.id)
+	if _, err := cr.cli.ContainerStart(ctx, cr.id, client.ContainerStartOptions{}); err != nil {
+		return fmt.Errorf("failed to start container: %w", err)
 	}
+	logger.Debugf("Started container: %v", cr.id)
+	return nil
 }
 
-func (cr *containerReference) start() common.Executor {
-	return func(ctx context.Context) error {
-		logger := common.Logger(ctx)
-		logger.Debugf("Starting container: %v", cr.id)
-
-		if _, err := cr.cli.ContainerStart(ctx, cr.id, client.ContainerStartOptions{}); err != nil {
-			return fmt.Errorf("failed to start container: %w", err)
-		}
-
-		logger.Debugf("Started container: %v", cr.id)
-		return nil
+func (cr *containerReference) startAttached(ctx context.Context) error {
+	tty, err := cr.containerTTY(ctx)
+	if err != nil {
+		return err
 	}
-}
-
-func (cr *containerReference) wait() common.Executor {
-	return func(ctx context.Context) error {
-		logger := common.Logger(ctx)
-		waitResult := cr.cli.ContainerWait(ctx, cr.id, client.ContainerWaitOptions{
-			Condition: container.WaitConditionNotRunning,
-		})
-		var statusCode int64
-		select {
-		case err := <-waitResult.Error:
-			if err != nil {
-				return fmt.Errorf("failed to wait for container: %w", err)
-			}
-		case status := <-waitResult.Result:
-			if status.Error != nil {
-				return fmt.Errorf("failed to wait for container: %s", status.Error.Message)
-			}
-			statusCode = status.StatusCode
+	out, err := cr.cli.ContainerAttach(ctx, cr.id, client.ContainerAttachOptions{
+		Stream: true,
+		Stdout: true,
+		Stderr: true,
+	})
+	if err != nil {
+		return fmt.Errorf("failed to attach to container: %w", err)
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	logger := common.Logger(ctx)
+	done := make(chan struct{})
+	stopClose := context.AfterFunc(ctx, out.Close)
+	go func() {
+		defer close(done)
+		defer out.Close()
+		defer stopClose()
+		if copyErr := cr.copyOutput(out.Reader, tty); copyErr != nil && ctx.Err() == nil {
+			logger.Error(copyErr)
 		}
+	}()
 
-		logger.Debugf("Return status: %v", statusCode)
+	condition := container.WaitConditionNextExit
+	if cr.input.AutoRemove {
+		condition = container.WaitConditionRemoved
+	}
+	wait := cr.cli.ContainerWait(ctx, cr.id, client.ContainerWaitOptions{Condition: condition})
+	if err := cr.start(ctx); err != nil {
+		cancel()
+		_, _ = waitForContainer(wait) // Moby sends the result on an unbuffered channel
+		return err
+	}
+	statusCode, err := waitForContainer(wait)
+	if err != nil {
+		return fmt.Errorf("failed to wait for container: %w", err)
+	}
+	logger.Debugf("Return status: %v", statusCode)
 
-		// The container has exited; wait for the attach() streaming goroutine to
-		// finish draining and flushing its output before returning, so the tail
-		// of the log is not lost. Bounded so a stuck stream cannot hang the step.
-		if cr.attachDone != nil {
-			select {
-			case <-cr.attachDone:
-			case <-time.After(DrainGracePeriod):
-				logger.Warn("Timed out draining container output")
-			}
-			cr.attachDone = nil
-		}
-
-		if statusCode == 0 {
-			return nil
-		}
-
+	select {
+	case <-done:
+	case <-time.After(DrainGracePeriod):
+		logger.Warn("Timed out draining container output")
+	}
+	if statusCode != 0 {
 		return ExitCodeError(statusCode)
 	}
+	return nil
 }
 
 // For Gitea

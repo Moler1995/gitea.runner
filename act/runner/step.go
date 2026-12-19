@@ -134,7 +134,11 @@ func runStepExecutor(step step, stage stepStage, executor common.Executor) commo
 			return nil
 		}
 
-		stepString := rc.ExprEval.InterpolateName(ctx, stepModel.String())
+		phase, ok := ctx.Value(stepPhaseKey{}).(stepPhase)
+		stepString := phase.name
+		if !ok || rc.Parent != nil {
+			stepString = rc.ExprEval.InterpolateName(ctx, stepModel.String())
+		}
 		if strings.Contains(stepString, "::add-mask::") {
 			stepString = "add-mask command"
 		}
@@ -340,19 +344,10 @@ func isStepEnabled(ctx context.Context, expr string, step step, stage stepStage)
 }
 
 func isContinueOnError(ctx context.Context, expr string, step step) (bool, error) {
-	// https://github.com/github/docs/blob/3ae84420bd10997bb5f35f629ebb7160fe776eae/content/actions/reference/workflow-syntax-for-github-actions.md?plain=true#L962
-	if strings.TrimSpace(expr) == "" {
+	if expr == "" {
 		return false, nil
 	}
-
-	rc := step.getRunContext()
-
-	continueOnError, err := EvalBool(ctx, rc.NewStepExpressionEvaluator(ctx, step), expr, exprparser.DefaultStatusCheckNone)
-	if err != nil {
-		return false, fmt.Errorf("continue-on-error expression %q evaluation failed: %s", expr, err)
-	}
-
-	return continueOnError, nil
+	return step.getRunContext().NewStepExpressionEvaluator(ctx, step).continueOnError(ctx, expr)
 }
 
 func mergeIntoMap(step step, target *map[string]string, maps ...map[string]string) {

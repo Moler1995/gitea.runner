@@ -372,7 +372,7 @@ func evalDockerArgsAndEnv(ctx context.Context, step step, action *model.Action, 
 
 func stepContainerInput(ctx context.Context, step step, image string, cmd, entrypoint []string, runnerOptions string) *container.NewContainerInput {
 	rc := step.getRunContext()
-	logWriter := rc.commandLogWriter(ctx)
+	stdout, stderr := rc.commandLogWriters(ctx)
 	envList := make([]string, 0)
 	for k, v := range *step.getEnv() {
 		if rc.IsHostEnv() && strings.EqualFold(k, rc.JobContainer.GetPathVariableName()) && v == rc.JobContainer.DefaultPathVariable() { // the runner's own PATH stays out, as on GitHub
@@ -398,8 +398,8 @@ func stepContainerInput(ctx context.Context, step step, image string, cmd, entry
 		Mounts:        mounts,
 		NetworkMode:   networkMode,
 		Binds:         binds,
-		Stdout:        logWriter,
-		Stderr:        logWriter,
+		Stdout:        stdout,
+		Stderr:        stderr,
 		Privileged:    rc.Config.Privileged,
 		UsernsMode:    rc.Config.UsernsMode,
 		Platform:      rc.Config.ContainerArchitecture,
@@ -493,25 +493,28 @@ func getOsSafeRelativePath(s, prefix string) string {
 	return actionName
 }
 
-func shouldRunPreStep(step actionStep) common.Conditional {
-	return func(ctx context.Context) bool {
-		log := common.Logger(ctx)
-
-		if step.getActionModel() == nil {
-			log.Debugf("skip pre step for '%s': no action model available", step.getStepModel())
-			return false
-		}
-
-		return true
-	}
+func hasPreStep(step actionStep) bool {
+	return hasActionHook(step, stepStagePre)
 }
 
-func hasPreStep(step actionStep) common.Conditional {
-	return func(ctx context.Context) bool {
-		runs := &step.getActionModel().Runs
-		return (runs.Using.IsComposite() && slices.ContainsFunc(runs.Steps, func(child model.Step) bool { return child.Uses != "" })) || // pre evaluates with before preceding steps produce outputs
-			(runs.Using.IsDocker() && runs.PreEntrypoint != "") ||
-			((runs.Using.IsNode() || runs.Using == model.ActionRunsUsingGo) && runs.Pre != "")
+func hasActionHook(step actionStep, stage stepStage) bool {
+	action := step.getActionModel()
+	if action == nil {
+		return false
+	}
+	runs := &action.Runs
+	switch {
+	case runs.Using.IsComposite():
+		composite := step.getCompositeSteps()
+		return composite != nil && slices.ContainsFunc(composite.actions, func(child actionStep) bool {
+			return (stage != stepStagePost || actionStarted(child)) && hasActionHook(child, stage)
+		})
+	case runs.Using.IsDocker():
+		return stage == stepStagePre && runs.PreEntrypoint != "" || stage == stepStagePost && runs.PostEntrypoint != ""
+	case runs.Using.IsNode(), runs.Using == model.ActionRunsUsingGo:
+		return stage == stepStagePre && runs.Pre != "" || stage == stepStagePost && runs.Post != ""
+	default:
+		return false
 	}
 }
 
@@ -529,7 +532,7 @@ func shouldRunPostStep(step actionStep) common.Conditional {
 			common.Logger(ctx).With("stepResult", model.StepStatusSkipped).Debugf("skipping post step for '%s'; its action did not start", step.getStepModel())
 			return false
 		}
-		return hasPostStep(step)
+		return hasActionHook(step, stepStagePost)
 	}
 }
 
@@ -542,15 +545,6 @@ func actionStarted(step actionStep) bool {
 	}
 	result := step.getRunContext().StepResults[step.getStepModel().ID]
 	return result != nil && result.Conclusion != model.StepStatusSkipped
-}
-
-func hasPostStep(step actionStep) bool {
-	runs := &step.getActionModel().Runs
-	if runs.Using.IsComposite() { // its post step only runs the post steps of its started actions
-		composite := step.getCompositeSteps()
-		return composite != nil && slices.ContainsFunc(composite.actions, func(child actionStep) bool { return actionStarted(child) && hasPostStep(child) })
-	}
-	return (runs.Using.IsDocker() && runs.PostEntrypoint != "") || ((runs.Using.IsNode() || runs.Using == model.ActionRunsUsingGo) && runs.Post != "")
 }
 
 func runActionHook(step actionStep, stage stepStage) common.Executor {

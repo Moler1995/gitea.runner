@@ -6,16 +6,19 @@ package cmd
 import (
 	"bytes"
 	"context"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 
 	"gitea.com/gitea/runner/act/common/logging"
 	"gitea.com/gitea/runner/internal/pkg/config"
 
+	"github.com/spf13/cobra"
 	"github.com/stretchr/testify/require"
 )
 
@@ -33,229 +36,119 @@ func (w cancelRegistrationPrompt) Write(data []byte) (int, error) {
 func TestRunRegisterCancelsWhilePrompting(t *testing.T) {
 	t.Setenv(registerTokenEnvVar, "")
 	t.Chdir(t.TempDir())
-	stdin, input, err := os.Pipe()
-	require.NoError(t, err)
-	previousStdin := os.Stdin
-	os.Stdin = stdin
-	t.Cleanup(func() {
-		_ = input.Close()
-		_ = stdin.Close()
-		os.Stdin = previousStdin
-	})
+	stdin, input := io.Pipe()
+	defer input.Close()
+	defer stdin.Close()
+	cmd := &cobra.Command{}
+	cmd.SetIn(stdin)
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	previousOutput := logging.Output()
 	logging.SetOutput(cancelRegistrationPrompt{cancel})
 	t.Cleanup(func() { logging.SetOutput(previousOutput) })
-	require.NoError(t, runRegister(ctx, &registerArgs{}, new(string))(nil, nil))
+	require.NoError(t, runRegister(ctx, &registerArgs{}, new(string))(cmd, nil))
 }
 
 func TestRegisterNonInteractiveReturnsLabelValidationError(t *testing.T) {
-	err := registerNoInteractive(t.Context(), "", &registerArgs{
-		Labels:       "ubuntu:host,,broken",
-		Token:        "token",
-		InstanceAddr: "http://localhost:3000",
-	})
+	t.Chdir(t.TempDir())
+	err := runRegister(t.Context(), &registerArgs{
+		NoInteractive: true,
+		InstanceAddr:  "http://localhost:3000",
+		Token:         "token",
+		Labels:        "ubuntu:host,,broken",
+	}, new(string))(&cobra.Command{}, nil)
 	require.ErrorContains(t, err, "empty label")
 }
 
-func TestRegisterInputsValidate(t *testing.T) {
-	tests := []struct {
-		name    string
-		inputs  registerInputs
-		wantErr string
-	}{
-		{
-			name:    "empty instance address",
-			inputs:  registerInputs{Token: "token"},
-			wantErr: "instance address is empty",
-		},
-		{
-			name:    "empty token",
-			inputs:  registerInputs{InstanceAddr: "http://localhost:3000"},
-			wantErr: "token is empty",
-		},
-		{
-			name:    "invalid label",
-			inputs:  registerInputs{InstanceAddr: "http://localhost:3000", Token: "token", Labels: []string{""}},
-			wantErr: "empty label",
-		},
-		{
-			name:   "valid",
-			inputs: registerInputs{InstanceAddr: "http://localhost:3000", Token: "token", Labels: []string{"ubuntu:host"}},
-		},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			err := tt.inputs.validate()
-			if tt.wantErr != "" {
-				require.EqualError(t, err, tt.wantErr)
-				return
-			}
-			require.NoError(t, err)
-		})
-	}
-}
-
-func TestValidateLabels(t *testing.T) {
-	require.NoError(t, validateLabels([]string{"ubuntu:host", "ubuntu:docker://node:18"}))
-	require.NoError(t, validateLabels([]string{"pool:e57e18d4-10d4-406f-93bf-60f127221bdd"}))
-	require.Error(t, validateLabels([]string{"ubuntu:host", ""}))
-}
-
-func TestRegisterInputsStageValue(t *testing.T) {
-	inputs := &registerInputs{
-		InstanceAddr: "http://localhost:3000",
-		Token:        "token",
-		RunnerName:   "runner",
-		Labels:       []string{"ubuntu:host", "ubuntu:docker://node:18"},
-	}
-	require.Equal(t, "http://localhost:3000", inputs.stageValue(StageInputInstance))
-	require.Equal(t, "token", inputs.stageValue(StageInputToken))
-	require.Equal(t, "runner", inputs.stageValue(StageInputRunnerName))
-	require.Equal(t, "ubuntu:host,ubuntu:docker://node:18", inputs.stageValue(StageInputLabels))
-	require.Empty(t, (&registerInputs{}).stageValue(StageInputLabels))
-	require.Empty(t, inputs.stageValue(StageWaitingForRegistration))
-}
-
-func TestRegisterInputsAssignToNext(t *testing.T) {
-	emptyCfg := &config.Config{}
-
-	t.Run("instance and token stay on empty value", func(t *testing.T) {
-		inputs := &registerInputs{}
-		require.Equal(t, StageInputInstance, inputs.assignToNext(StageInputInstance, "", emptyCfg))
-		require.Equal(t, StageInputToken, inputs.assignToNext(StageInputToken, "", emptyCfg))
-	})
-
-	t.Run("instance then token then runner name", func(t *testing.T) {
-		inputs := &registerInputs{}
-		require.Equal(t, StageInputToken, inputs.assignToNext(StageInputInstance, "http://localhost:3000", emptyCfg))
-		require.Equal(t, "http://localhost:3000", inputs.InstanceAddr)
-		require.Equal(t, StageInputRunnerName, inputs.assignToNext(StageInputToken, "token", emptyCfg))
-		require.Equal(t, "token", inputs.Token)
-	})
-
-	t.Run("empty runner name falls back to hostname", func(t *testing.T) {
-		inputs := &registerInputs{}
-		require.Equal(t, StageInputLabels, inputs.assignToNext(StageInputRunnerName, "", emptyCfg))
-		hostname, _ := os.Hostname()
-		require.Equal(t, hostname, inputs.RunnerName)
-	})
-
-	t.Run("labels from config skip the labels stage", func(t *testing.T) {
-		cfg := &config.Config{}
-		cfg.Runner.Labels = []string{" ubuntu:host ", " ", "pool:e57e18d4"}
-		inputs := &registerInputs{}
-		require.Equal(t, StageWaitingForRegistration, inputs.assignToNext(StageInputRunnerName, "runner", cfg))
-		require.Equal(t, []string{"ubuntu:host", "pool:e57e18d4"}, inputs.Labels)
-	})
-
-	t.Run("blank labels input uses defaults", func(t *testing.T) {
-		inputs := &registerInputs{}
-		require.Equal(t, StageWaitingForRegistration, inputs.assignToNext(StageInputLabels, "", emptyCfg))
-		require.Equal(t, defaultLabels, inputs.Labels)
-	})
-
-	t.Run("invalid labels input loops back", func(t *testing.T) {
-		inputs := &registerInputs{}
-		require.Equal(t, StageInputLabels, inputs.assignToNext(StageInputLabels, "ubuntu:host, ,bad", emptyCfg))
-		require.Nil(t, inputs.Labels)
-	})
-
-	t.Run("labels containing a colon are accepted", func(t *testing.T) {
-		inputs := &registerInputs{}
-		require.Equal(t, StageWaitingForRegistration, inputs.assignToNext(StageInputLabels, "pool:e57e18d4 , ubuntu:host", emptyCfg))
-		require.Equal(t, []string{"pool:e57e18d4", "ubuntu:host"}, inputs.Labels)
-	})
-
-	t.Run("overwrite local config", func(t *testing.T) {
-		inputs := &registerInputs{}
-		require.Equal(t, StageInputInstance, inputs.assignToNext(StageOverwriteLocalConfig, "Y", emptyCfg))
-		require.Equal(t, StageInputInstance, inputs.assignToNext(StageOverwriteLocalConfig, "y", emptyCfg))
-		require.Equal(t, StageExit, inputs.assignToNext(StageOverwriteLocalConfig, "n", emptyCfg))
-	})
-
-	t.Run("unknown stage", func(t *testing.T) {
-		inputs := &registerInputs{}
-		require.Equal(t, StageUnknown, inputs.assignToNext(StageWaitingForRegistration, "x", emptyCfg))
-	})
-}
-
-func TestInitInputs(t *testing.T) {
+func TestRegistrationPrompts(t *testing.T) {
 	t.Setenv(registerTokenEnvVar, "")
+	cfg := &config.Config{}
+	cfg.Runner.File = filepath.Join(t.TempDir(), ".runner")
+	require.NoError(t, os.WriteFile(cfg.Runner.File, nil, 0o600))
+	answers := func(lines ...string) io.Reader {
+		return strings.NewReader(strings.Join(lines, "\n") + "\n")
+	}
+	args := &registerArgs{}
+	reg, _, err := args.registration(cfg, answers(""))
+	require.NoError(t, err)
+	require.Nil(t, reg)
+
+	reg, parsed, err := args.registration(cfg, answers("Y", " ", " http://localhost:3000 ", "", " from-input ", "", "ubuntu:host,,broken", "pool:e57e18d4 , ubuntu:host"))
+	require.NoError(t, err)
+	require.Equal(t, "http://localhost:3000", reg.Address)
+	require.Equal(t, "from-input", reg.Token)
+	hostname, _ := os.Hostname()
+	require.Equal(t, hostname, reg.Name)
+	require.Equal(t, []string{"pool:e57e18d4", "ubuntu:host"}, reg.Labels)
+	require.Equal(t, []string{"pool:e57e18d4", "ubuntu"}, parsed.Names())
+
+	args = &registerArgs{InstanceAddr: reg.Address, Token: reg.Token, RunnerName: "runner", Labels: "bad,,"}
+	reg, _, err = args.registration(cfg, answers("y", ""))
+	require.NoError(t, err)
+	require.Equal(t, defaultLabels, reg.Labels)
+
+	cfg.Runner.Labels = []string{" ubuntu:host ", " ", "pool:e57e18d4"}
+	reg, _, err = args.registration(cfg, answers("y"))
+	require.NoError(t, err)
+	require.Equal(t, []string{"ubuntu:host", "pool:e57e18d4"}, reg.Labels)
+
+	args.NoInteractive = true
+	cfg.Runner.Labels = []string{" ubuntu:host "}
+	reg, _, err = args.registration(cfg, nil)
+	require.NoError(t, err)
+	require.Equal(t, []string{"ubuntu:host"}, reg.Labels)
+}
+
+func TestRegistrationInputs(t *testing.T) {
+	t.Setenv(registerTokenEnvVar, "")
+	cfg := &config.Config{}
 	missingTokenFile := filepath.Join(t.TempDir(), "missing-token")
-	_, readErr := os.ReadFile(missingTokenFile)
-	require.ErrorIs(t, readErr, os.ErrNotExist)
+	_, _, err := (&registerArgs{NoInteractive: true, TokenFile: missingTokenFile}).registration(cfg, nil)
+	require.ErrorIs(t, err, os.ErrNotExist)
+	require.ErrorContains(t, err, "cannot read the token file: "+missingTokenFile)
+
 	for _, tc := range []struct {
-		name, tokenFile, wantErr string
-		env                      *string
+		name, address, token, wantErr string
 	}{
 		{name: "missing token", wantErr: "missing token, token-file argument, or GITEA_RUNNER_REGISTRATION_TOKEN environment variable"},
-		{name: "empty token", env: new(""), wantErr: "missing token, token-file argument, or GITEA_RUNNER_REGISTRATION_TOKEN environment variable"},
-		{
-			name: "invalid token file", tokenFile: missingTokenFile, env: new("from-env"),
-			wantErr: "cannot read the token file: " + missingTokenFile + ", " + readErr.Error(),
-		},
+		{name: "empty token", address: "http://localhost:3000", token: " ", wantErr: "token is empty"},
+		{name: "empty instance", token: "token", wantErr: "instance address is empty"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if tc.env != nil {
-				t.Setenv(registerTokenEnvVar, *tc.env)
-			}
-			_, err := initInputs(&registerArgs{
-				NoInteractive: true,
-				InstanceAddr:  "http://localhost:3000",
-				TokenFile:     tc.tokenFile,
-				RunnerName:    "runner",
-				Ephemeral:     true,
-				Labels:        " ubuntu:host , ubuntu:docker://node:18 ",
-			})
+			args := &registerArgs{NoInteractive: true, InstanceAddr: tc.address, Token: tc.token}
+			_, _, err := args.registration(cfg, nil)
 			require.EqualError(t, err, tc.wantErr)
 		})
 	}
 
+	t.Setenv(registerTokenEnvVar, "from-env")
+	tokenFile := filepath.Join(t.TempDir(), "from-file")
+	require.NoError(t, os.WriteFile(tokenFile, []byte("from-file\n"), 0o600))
 	for _, tc := range []struct {
-		name, address, token, runnerName, wantToken string
-		file                                        bool
+		name, token, file, want string
 	}{
-		{name: "interactive token prompt", address: "http://localhost:3000", runnerName: "runner"},
-		{name: "valid token", address: " http://localhost:3000 ", token: "from-plain-arg\n", runnerName: "runner\n", wantToken: "from-plain-arg"},
-		{name: "valid token file", address: "http://localhost:3000", runnerName: "runner", file: true, wantToken: "from-file"},
-		{name: "token from environment variable", address: "http://localhost:3000", runnerName: "runner", wantToken: "from-env"},
+		{"environment", "", "", "from-env"},
+		{"argument", " from-plain-arg\n", "", "from-plain-arg"},
+		{"file", "from-plain-arg", tokenFile, "from-file"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			t.Setenv(registerTokenEnvVar, "from-env")
-			if tc.wantToken == "" {
-				t.Setenv(registerTokenEnvVar, "")
-			}
-			var tokenFile string
-			if tc.file {
-				tokenFile = filepath.Join(t.TempDir(), "from-file")
-				require.NoError(t, os.WriteFile(tokenFile, []byte("from-file\n"), 0o600))
-			}
-			inputs, err := initInputs(&registerArgs{
-				InstanceAddr: tc.address,
+			args := &registerArgs{
+				InstanceAddr: " http://localhost:3000 ",
 				Token:        tc.token,
-				TokenFile:    tokenFile,
-				RunnerName:   tc.runnerName,
+				TokenFile:    tc.file,
+				RunnerName:   "runner\n",
 				Ephemeral:    true,
 				Labels:       " ubuntu:host , ubuntu:docker://node:18 ",
-			})
+			}
+			reg, _, err := args.registration(cfg, strings.NewReader(""))
 			require.NoError(t, err)
-			require.Equal(t, "http://localhost:3000", inputs.InstanceAddr)
-			require.Equal(t, tc.wantToken, inputs.Token)
-			require.Equal(t, "runner", inputs.RunnerName)
-			require.True(t, inputs.Ephemeral)
-			require.Equal(t, []string{"ubuntu:host", "ubuntu:docker://node:18"}, inputs.Labels)
+			require.Equal(t, "http://localhost:3000", reg.Address)
+			require.Equal(t, tc.want, reg.Token)
+			require.Equal(t, "runner", reg.Name)
+			require.True(t, reg.Ephemeral)
+			require.Equal(t, []string{"ubuntu:host", "ubuntu:docker://node:18"}, reg.Labels)
 		})
 	}
-
-	t.Run("empty labels", func(t *testing.T) {
-		inputs, _ := initInputs(&registerArgs{
-			Token:  "from-plain-arg",
-			Labels: "  ",
-		})
-		require.Nil(t, inputs.Labels)
-	})
 }
 
 func TestDoRegisterReturnsPingErrorWithoutRetrying(t *testing.T) {
@@ -268,7 +161,7 @@ func TestDoRegisterReturnsPingErrorWithoutRetrying(t *testing.T) {
 
 	cfg := &config.Config{}
 	cfg.Runner.File = filepath.Join(t.TempDir(), ".runner")
-	err := doRegister(t.Context(), cfg, &registerInputs{InstanceAddr: server.URL, RunnerName: "runner"})
+	err := doRegister(t.Context(), cfg, &config.Registration{Address: server.URL, Name: "runner"}, nil)
 	require.ErrorContains(t, err, "cannot ping the Gitea instance server")
 	require.Equal(t, int32(1), requests.Load())
 }
