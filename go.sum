@@ -1,7 +1,7 @@
 connectrpc.com/connect/v2 v2.2.0 h1:XAVqW0onPSDdaktOmetX57dihVhpBE6VEtzPgoDgUfw=
 connectrpc.com/connect/v2 v2.2.0/go.mod h1:fdsnNGYs0GgxGFVU/kqQARYcIlfcsJfffEkTFr/LHNg=
-gitea.dev/actionslib v1.7.2 h1:3PKtGQodwr+HiVW2z5Bt8gKGHU/ZgLHB1YwjQIb0nRY=
-gitea.dev/actionslib v1.7.2/go.mod h1:zeotN77ToDj/03j6zI2KKqMjSoDhlG8RHtOnC1zcOKE=
+gitea.dev/actionslib v1.8.0 h1:KgmlpBbjBwZ/UMNh/ohyviAC4MSKQqhd+ZY9lG4DURA=
+gitea.dev/actionslib v1.8.0/go.mod h1:YRjXktJCZNWrZPio5OcTPCmJm6d9LdX7B7E0Lfaa3Es=
 github.com/Microsoft/go-winio v0.6.2 h1:F2VQgta7ecxGYO8k3ZZz3RS8fVIXVxONVUPlNERoyfY=
 github.com/Microsoft/go-winio v0.6.2/go.mod h1:yd8OoFMLzJbo9gZq8j5qaps8bJ9aShtEA8Ipt1oGCvU=
 github.com/beorn7/perks v1.0.1 h1:VlbKKnNfV8bJzeqoa4cOKqO6bYr3WgKZxO8Z16+hsOM=

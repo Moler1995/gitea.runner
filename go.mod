@@ -6,7 +6,7 @@ toolchain go1.27.5
 
 require (
 	connectrpc.com/connect/v2 v2.2.0
-	gitea.dev/actionslib v1.7.2
+	gitea.dev/actionslib v1.8.0
 	github.com/bmatcuk/doublestar/v4 v4.10.7
 	github.com/coder/websocket v1.8.16
 	github.com/containerd/errdefs v1.0.0
