@@ -7,9 +7,11 @@ import (
 	"context"
 	"net/url"
 	"os"
+	"regexp"
 	"slices"
 	"strings"
 
+	"gitea.com/gitea/runner/act/common"
 	"gitea.com/gitea/runner/act/common/logging"
 	"gitea.com/gitea/runner/act/container"
 
@@ -109,27 +111,19 @@ func WarnIfDaemonHasNoProxy(ctx context.Context) {
 	}
 }
 
-// proxyPasswords returns the passwords embedded in the runner's proxy URLs, to mask before
-// a job echoes its environment.
-func proxyPasswords(envs map[string]string) []string {
-	cfg := httpproxy.FromEnvironment()
-	raws := []string{cfg.HTTPProxy, cfg.HTTPSProxy}
+var proxyPassword = regexp.MustCompile(`(?i)^[^=]+_proxy=(?:[^:/?#]+://)?[^:/?#]*:([^/?#]+)@`)
+
+// ProxyPasswords returns the passwords in the proxy variables of the runner and envs, as written and decoded.
+func ProxyPasswords(envs map[string]string) []string {
+	entries := os.Environ()
 	for name, value := range envs {
-		if strings.EqualFold(name, "http_proxy") || strings.EqualFold(name, "https_proxy") { // Windows reads env names in any case
-			raws = append(raws, value)
-		}
+		entries = append(entries, name+"="+value)
 	}
 	var passwords []string
-	for _, raw := range raws {
-		parsed, err := url.Parse(raw)
-		if err != nil || parsed.Scheme == "" || parsed.Host == "" {
-			parsed, err = url.Parse("http://" + raw)
-		}
-		if err != nil {
-			continue
-		}
-		if password, ok := parsed.User.Password(); ok && password != "" && !slices.Contains(passwords, password) {
-			passwords = append(passwords, password)
+	for _, entry := range entries {
+		if match := proxyPassword.FindStringSubmatch(entry); match != nil {
+			decoded, _ := url.PathUnescape(match[1])
+			passwords = common.AppendUnique(passwords, []string{match[1], decoded})
 		}
 	}
 	return passwords

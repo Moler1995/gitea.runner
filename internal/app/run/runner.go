@@ -305,7 +305,7 @@ func (r *Runner) Run(ctx context.Context, task *runnerv1.Task) (err error) {
 	ctx, cancelJob := context.WithCancelCause(ctx)
 	ctx, endJob := telemetry.StartJob(ctx, task)
 	// A proxy URL may carry credentials, and every job is given it; keep them out of the log.
-	reporter := report.NewReporter(ctx, cancelJob, r.client, task, r.cfg, proxyPasswords(r.envs)...)
+	reporter := report.NewReporter(ctx, cancelJob, r.client, task, r.cfg, ProxyPasswords(r.envs)...)
 	var volumeCleanup []common.Executor
 	var volumeCleanupMu sync.Mutex
 	if r.cfg.Runner.PostTaskScript == "" {
@@ -621,7 +621,7 @@ func (r *Runner) run(ctx context.Context, task *runnerv1.Task, reporter *report.
 		Env:                  envs,
 		ProxyEnv:             proxyEnv,
 		Secrets:              task.Secrets,
-		ExtraMasks:           append(proxyPasswords(r.envs), preset.Token),
+		ExtraMasks:           append(ProxyPasswords(r.envs), preset.Token),
 		GitHubInstance:       strings.TrimSuffix(r.client.Address(), "/"),
 		NoSkipCheckout:       true,
 		DisableActEnv:        r.cfg.Runner.SetActEnv != nil && !*r.cfg.Runner.SetActEnv,

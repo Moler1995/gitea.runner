@@ -167,20 +167,12 @@ func TestBypassProxyForDockerHost(t *testing.T) {
 
 func TestProxyPasswords(t *testing.T) {
 	clearProxyEnv(t)
-	t.Setenv("http_proxy", "http://user:hunter2@proxy:3128")
-	t.Setenv("https_proxy", "http://user:s3cret@proxy:3128")
-	assert.Equal(t, []string{"hunter2", "s3cret"}, proxyPasswords(nil))
-
-	t.Setenv("http_proxy", "user:hunter2@proxy:3128")
+	t.Setenv("http_proxy", "http://user:Pa!ss%23word@proxy:3128/?contact=ops@example.com")
 	t.Setenv("https_proxy", "user:s3cret@proxy:3128")
-	assert.Equal(t, []string{"hunter2", "s3cret"}, proxyPasswords(nil))
-
-	t.Setenv("https_proxy", "http://proxy:3128")
-	assert.Equal(t, []string{"hunter2"}, proxyPasswords(nil))
-
-	clearProxyEnv(t)
-	assert.Equal(t, []string{"configured"}, proxyPasswords(map[string]string{
-		"Http_Proxy": "http://user:configured@proxy:3128",
+	assert.ElementsMatch(t, []string{"Pa!ss%23word", "Pa!ss#word", "s3cret", "a^b", "socks"}, ProxyPasswords(map[string]string{
+		"Http_Proxy":  "http://user:a^b@proxy:3128",
+		"ALL_PROXY":   "socks5://user:socks@proxy:1080",
+		"HTTPS_PROXY": "http://git@proxy:3128",
 	}))
 }
 
