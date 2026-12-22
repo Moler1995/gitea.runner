@@ -6,7 +6,7 @@ toolchain go1.27.5
 
 require (
 	connectrpc.com/connect/v2 v2.2.0
-	gitea.dev/actionslib v1.7.2
+	gitea.dev/actionslib v1.8.0
 	github.com/bmatcuk/doublestar/v4 v4.10.7
 	github.com/coder/websocket v1.8.16
 	github.com/containerd/errdefs v1.0.0
@@ -33,7 +33,7 @@ require (
 	go.opentelemetry.io/otel/trace v1.48.0
 	go.opentelemetry.io/proto/otlp v1.12.0
 	go.yaml.in/yaml/v4 v4.0.0
-	golang.org/x/net v0.64.0
+	golang.org/x/net v0.65.0
 	golang.org/x/sync v0.25.0
 	golang.org/x/sys v0.51.0
 	golang.org/x/term v0.49.0
