@@ -9,6 +9,7 @@ package container
 import (
 	"bufio"
 	"cmp"
+	"encoding/json/jsontext"
 	"encoding/json/v2"
 	"errors"
 	"io"
@@ -23,8 +24,9 @@ type dockerMessage struct {
 	ErrorDetail struct {
 		Message string `json:"message"`
 	} `json:"errorDetail"`
-	Status   string `json:"status"`
-	Progress string `json:"progress"`
+	Status   string         `json:"status"`
+	Progress string         `json:"progress"`
+	Aux      jsontext.Value `json:"aux"`
 }
 
 func logDockerResponse(logger *logging.Logger, dockerResponse io.ReadCloser, log func(string, ...any)) error {
@@ -32,6 +34,7 @@ func logDockerResponse(logger *logging.Logger, dockerResponse io.ReadCloser, log
 
 	scanner := bufio.NewScanner(dockerResponse)
 	scanner.Buffer(nil, 64*1024*1024) // a build echoes long instructions in one record
+	trace := buildTrace{log: log, steps: map[string]*buildStep{}}
 	for scanner.Scan() {
 		line := scanner.Bytes()
 		var msg dockerMessage
@@ -41,11 +44,18 @@ func logDockerResponse(logger *logging.Logger, dockerResponse io.ReadCloser, log
 		}
 
 		if message := cmp.Or(msg.Error, msg.ErrorDetail.Message); message != "" {
+			trace.flush()
 			log("%s", message)
 			return errors.New(message)
 		}
 
 		switch {
+		case msg.ID == "moby.buildkit.trace":
+			var status []byte
+			if err := json.Unmarshal(msg.Aux, &status); err != nil {
+				logger.Debugf("Unable to decode build status: %v", err)
+			}
+			trace.print(status)
 		case msg.Status != "":
 			if msg.Progress != "" {
 				log("%s :: %s :: %s\n", msg.Status, msg.ID, msg.Progress)
@@ -59,5 +69,6 @@ func logDockerResponse(logger *logging.Logger, dockerResponse io.ReadCloser, log
 		}
 	}
 
+	trace.flush()
 	return scanner.Err()
 }
