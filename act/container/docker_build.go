@@ -22,6 +22,7 @@ import (
 
 	"gitea.com/gitea/runner/act/common"
 
+	"github.com/moby/moby/api/types/build"
 	"github.com/moby/moby/client"
 	"github.com/moby/patternmatcher"
 	"github.com/moby/patternmatcher/ignorefile"
@@ -50,12 +51,11 @@ func NewDockerBuildExecutor(input NewDockerBuildExecutorInput) common.Executor {
 		logger.Debugf("Building image from '%v'", input.ContextDir)
 
 		options := client.ImageBuildOptions{
-			Tags:        []string{input.ImageTag},
-			Labels:      map[string]string{"com.gitea.runner.image": input.ImageTag}, // own image ID per tag, so removing one never deletes another job's identical build
-			Remove:      true,
-			AuthConfigs: LoadDockerAuthConfigs(ctx),
-			Dockerfile:  input.Dockerfile,
-			BuildArgs:   input.BuildArgs,
+			Tags:       []string{input.ImageTag},
+			Labels:     map[string]string{"com.gitea.runner.image": input.ImageTag}, // own image ID per tag, so removing one never deletes another job's identical build
+			Remove:     true,
+			Dockerfile: input.Dockerfile,
+			BuildArgs:  input.BuildArgs,
 		}
 		platform, err := parsePlatform(input.Platform)
 		if err != nil {
@@ -77,6 +77,18 @@ func NewDockerBuildExecutor(input NewDockerBuildExecutorInput) common.Executor {
 		defer buildContext.Close()
 
 		logger.Debugf("Creating image from context dir '%s' with tag '%s' and platform '%s'", input.ContextDir, input.ImageTag, input.Platform)
+		if ping, err := cli.Ping(ctx, client.PingOptions{}); err == nil && ping.BuilderVersion == build.BuilderBuildKit {
+			sessionID, session, err := startBuildSession(ctx, cli)
+			if err != nil {
+				logger.Warnf("BuildKit is unavailable, using the classic builder: %v", err)
+			} else {
+				defer session.Close()
+				options.Version, options.SessionID = build.BuilderBuildKit, sessionID
+			}
+		}
+		if options.SessionID == "" {
+			options.AuthConfigs = LoadDockerAuthConfigs(ctx)
+		}
 		resp, err := cli.ImageBuild(ctx, buildContext, options)
 		if err != nil {
 			return err

@@ -174,9 +174,9 @@ func (c *dockerConfig) authConfig(ctx context.Context, key string) (registry.Aut
 		helper = named
 	}
 	if helper == "" {
-		return c.fileAuth(key), nil
+		return findRegistryAuth(c.Auths, key), nil
 	}
-	auth := c.fileAuth(key)
+	auth := findRegistryAuth(c.Auths, key)
 	stored, err := helperCredentials(ctx, helper, key)
 	if err != nil {
 		return auth, err
@@ -185,11 +185,11 @@ func (c *dockerConfig) authConfig(ctx context.Context, key string) (registry.Aut
 	return auth, nil
 }
 
-func (c *dockerConfig) fileAuth(key string) registry.AuthConfig {
-	if auth, ok := c.Auths[key]; ok {
+func findRegistryAuth(auths map[string]registry.AuthConfig, key string) registry.AuthConfig {
+	if auth, ok := auths[key]; ok {
 		return auth
 	}
-	for address, auth := range c.Auths {
+	for address, auth := range auths {
 		if registryHostname(address) == key {
 			return auth
 		}

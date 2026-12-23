@@ -18,7 +18,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"regexp"
 	"runtime"
 	"slices"
 	"strings"
@@ -327,23 +326,6 @@ func planWorkflows(plan *model.Plan) []*model.Workflow {
 	return workflows
 }
 
-var execProxyPassword = regexp.MustCompile(`(?i)^https?_proxy=(?:[^:/?#]+://)?[^:/?#]*:([^/?#]+)@`)
-
-func execProxyMasks(env map[string]string) []string {
-	entries := os.Environ()
-	for name, value := range env {
-		entries = append(entries, name+"="+value)
-	}
-	var masks []string
-	for _, entry := range entries {
-		if match := execProxyPassword.FindStringSubmatch(entry); match != nil {
-			decoded, _ := url.PathUnescape(match[1])
-			masks = common.AppendUnique(masks, []string{match[1], cmp.Or(decoded, match[1])})
-		}
-	}
-	return masks
-}
-
 func (i *executeArgs) runnerConfig(eventName string, env, proxyEnv map[string]string, maxLifetime time.Duration, sharedToolCache bool) (*runner.Config, error) {
 	eventJSON, err := i.eventJSON()
 	if err != nil {
@@ -360,7 +342,7 @@ func (i *executeArgs) runnerConfig(eventName string, env, proxyEnv map[string]st
 		ProxyEnv:                          proxyEnv,
 		Vars:                              i.LoadVars(),
 		Secrets:                           i.LoadSecrets(),
-		ExtraMasks:                        execProxyMasks(env),
+		ExtraMasks:                        run.ProxyPasswords(env),
 		InsecureSecrets:                   i.insecureSecrets,
 		Privileged:                        i.privileged,
 		UsernsMode:                        i.usernsMode,
