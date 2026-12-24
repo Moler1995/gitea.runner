@@ -5,6 +5,7 @@
 package container
 
 import (
+	"cmp"
 	"context"
 	"path/filepath"
 	"regexp"
@@ -14,7 +15,9 @@ import (
 	"gitea.com/gitea/runner/act/common/logging"
 )
 
-type LinuxContainerEnvironmentExtensions struct{}
+type LinuxContainerEnvironmentExtensions struct {
+	runnerOS string
+}
 
 var windowsPathRegex = regexp.MustCompile(`^([a-zA-Z]):\\(.+)$`)
 
@@ -96,9 +99,9 @@ func cachedRunnerArch(ctx context.Context) string {
 	return cache.arch
 }
 
-func (*LinuxContainerEnvironmentExtensions) GetRunnerContext(ctx context.Context) map[string]any {
+func (ext *LinuxContainerEnvironmentExtensions) GetRunnerContext(ctx context.Context) map[string]any {
 	return map[string]any{
-		"os":         "Linux",
+		"os":         cmp.Or(ext.runnerOS, "Linux"),
 		"arch":       cachedRunnerArch(ctx),
 		"temp":       "/tmp",
 		"tool_cache": DefaultToolCache,

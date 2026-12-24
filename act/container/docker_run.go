@@ -764,6 +764,11 @@ func (cr *containerReference) create(capAdd, capDrop []string) common.Executor {
 			return err
 		}
 
+		cr.runnerOS = goOsToActionOs(cr.inspectImageOS(ctx, platform))
+		if index := slices.Index(config.Env, "RUNNER_OS=Linux"); index >= 0 {
+			config.Env[index] = "RUNNER_OS=" + cr.runnerOS
+		}
+
 		hostConfig := &container.HostConfig{
 			CapAdd:       capAdd,
 			CapDrop:      capDrop,
@@ -813,6 +818,20 @@ func (cr *containerReference) create(capAdd, capDrop []string) common.Executor {
 		cr.id = resp.ID
 		return nil
 	}
+}
+
+func (cr *containerReference) inspectImageOS(ctx context.Context, platform *specs.Platform) string {
+	if cr.targetOS(ctx) == "linux" { // its containers run on Linux whatever the image says
+		return "linux"
+	}
+	if platform != nil {
+		return platform.OS
+	}
+	image, err := cr.cli.ImageInspect(ctx, cr.input.Image)
+	if err != nil {
+		common.Logger(ctx).Debugf("failed to inspect image %s for its OS: %v", cr.input.Image, err)
+	}
+	return cmp.Or(image.Os, "linux")
 }
 
 func (cr *containerReference) containerPlatform(ctx context.Context) (*specs.Platform, error) {

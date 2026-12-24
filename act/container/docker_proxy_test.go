@@ -517,6 +517,7 @@ type probeClient struct {
 	stat       func(string) error
 	mounts     []container.MountPoint
 	containers []container.Summary
+	imageOS    string
 }
 
 func (c *probeClient) Info(_ctx context.Context, _opts mobyclient.InfoOptions) (mobyclient.SystemInfoResult, error) {
@@ -541,6 +542,14 @@ func (c *probeClient) ContainerInspect(context.Context, string, mobyclient.Conta
 
 func (c *probeClient) ImageList(context.Context, mobyclient.ImageListOptions) (mobyclient.ImageListResult, error) {
 	return mobyclient.ImageListResult{Items: []image.Summary{{ID: "removed-image"}, {ID: "probe-image"}}}, nil
+}
+
+func (c *probeClient) ImageInspect(context.Context, string, ...mobyclient.ImageInspectOption) (mobyclient.ImageInspectResult, error) {
+	return mobyclient.ImageInspectResult{Os: c.imageOS}, nil
+}
+
+func (c *probeClient) ServerVersion(context.Context, mobyclient.ServerVersionOptions) (mobyclient.ServerVersionResult, error) {
+	return mobyclient.ServerVersionResult{APIVersion: "1.41"}, nil
 }
 
 func (c *probeClient) ContainerCreate(ctx context.Context, opts mobyclient.ContainerCreateOptions) (mobyclient.ContainerCreateResult, error) {
