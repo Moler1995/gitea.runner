@@ -1251,6 +1251,27 @@ func TestDockerCreateNetworkAliases(t *testing.T) {
 	}
 }
 
+func TestDockerCreateRunnerOS(t *testing.T) {
+	t.Setenv("DOCKER_HOST", "://")
+	for _, test := range []struct{ daemonOS, platform, imageOS, want string }{
+		{"freebsd", "", "freebsd", "FreeBSD"},
+		{"freebsd", "", "", "Linux"},
+		{"freebsd", "linux/amd64", "freebsd", "Linux"},
+		{"linux", "", "freebsd", "Linux"},
+	} {
+		cr := &containerReference{
+			daemonOS: test.daemonOS,
+			input:    &NewContainerInput{Platform: test.platform, Env: []string{"RUNNER_OS=Linux"}},
+			cli: &probeClient{imageOS: test.imageOS, create: func(_ctx context.Context, opts mobyclient.ContainerCreateOptions) (mobyclient.ContainerCreateResult, error) {
+				assert.Equal(t, []string{"RUNNER_OS=" + test.want}, opts.Config.Env, test)
+				return mobyclient.ContainerCreateResult{}, nil
+			}},
+		}
+		require.NoError(t, cr.create(nil, nil)(t.Context()))
+		assert.Equal(t, test.want, cr.GetRunnerContext(t.Context())["os"], test)
+	}
+}
+
 func TestMergeContainerConfigsKeepsNetworkAliasesFromOptions(t *testing.T) {
 	logger := logging.New(logtest.New())
 	cr := &containerReference{input: &NewContainerInput{
