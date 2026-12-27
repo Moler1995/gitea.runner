@@ -264,8 +264,10 @@ func TestMaybeCopyToActionDirHoldsCloneLock(t *testing.T) {
 	cm := &containerMock{}
 	cm.On("CopyDir", "/var/run/act/actions/", actionDir+"/", false, true).Return(func(context.Context) error {
 		_, err := lock.TryLock(actionDir)
-		assert.ErrorIs(t, err, lock.ErrLocked)
-		return nil
+		require.ErrorIs(t, err, lock.ErrLocked)
+		release, err := lock.TryRLock(actionDir)
+		require.NoError(t, err)
+		return release()
 	})
 	step := &stepActionRemote{Step: &model.Step{Uses: "remote/action@v1"}, RunContext: &RunContext{Config: &Config{}, JobContainer: cm}}
 

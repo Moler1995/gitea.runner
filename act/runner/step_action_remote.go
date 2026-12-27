@@ -124,7 +124,7 @@ func (sar *stepActionRemote) prepareActionExecutor() common.Executor {
 		}
 		sar.actionDir = download.dir
 
-		unlock, err := git.AcquireCloneLock(ctx, sar.actionDir)
+		unlock, err := git.AcquireCloneReadLock(ctx, sar.actionDir)
 		if err != nil {
 			return err
 		}

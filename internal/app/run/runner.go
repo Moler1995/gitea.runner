@@ -827,7 +827,7 @@ func postInternalCache(url, secret string, body any) error {
 	}
 	req.Header.Set("Authorization", "Bearer "+secret)
 	req.Header.Set("Content-Type", "application/json")
-	client := &http.Client{Timeout: 5 * time.Second}
+	client := &http.Client{Timeout: 5 * time.Second, CheckRedirect: common.CheckCredentialRedirect}
 	resp, err := client.Do(req)
 	if err != nil {
 		return errors.Unwrap(err)

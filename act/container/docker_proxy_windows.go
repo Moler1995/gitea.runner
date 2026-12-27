@@ -10,6 +10,10 @@ import (
 	"os"
 )
 
+func socketGroup(_ string) []string {
+	return nil
+}
+
 func copyDockerSocketPermissions(_, _ string, _ os.FileInfo) error {
 	return errors.New("docker socket ownership cannot be preserved on Windows")
 }

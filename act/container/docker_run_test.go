@@ -21,6 +21,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1168,18 +1169,23 @@ func TestMergeContainerConfigsWarnsOnlyAboutOptionsThatWereGiven(t *testing.T) {
 }
 
 func TestDockerCreateKeepsInputEntrypoint(t *testing.T) {
-	const defaults = "--memory=96m --memory-swap=-1 --pids-limit=64 --user=1234 --read-only --cpus=1.5 --restart=on-failure:3 --link=service:db --cap-drop=CHOWN -P --expose=1-4097"
+	const defaults = "--memory=96m --memory-swap=-1 --pids-limit=64 --user=1234 --read-only --cpus=1.5 --restart=on-failure:3 --link=service:db --cap-drop=CHOWN --group-add=audio -P --expose=1-4097"
 	_, parsed, _ := mustParse(t, defaults+" --init --network bridge --cap-drop NET_RAW")
 	wantHost := &container.HostConfig{Binds: []string{}, Mounts: []mount.Mount{}}
 	overlay(reflect.ValueOf(wantHost).Elem(), reflect.ValueOf(parsed).Elem(), false)
 	for _, entrypoint := range [][]string{nil, {"sleep", "3600"}} {
-		for optionEntrypoint, runnerOptions := range map[string]string{"/sbin/dumb-init": "--entrypoint=runner-entrypoint", "": ""} {
+		for optionEntrypoint, runnerOptions := range map[string]string{"/sbin/dumb-init": "--entrypoint=runner-entrypoint --user=1234", "": ""} {
+			wantHost.GroupAdd = []string{"audio"}
+			if runnerOptions == "" && runtime.GOOS != "windows" {
+				wantHost.GroupAdd = []string{"audio", "0"}
+			}
 			logger, hook := logtest.NewLogger()
 			cr := &containerReference{
 				input: &NewContainerInput{
 					NetworkMode:     "bridge",
 					Entrypoint:      entrypoint,
 					Image:           "example:latest",
+					DaemonSocket:    t.TempDir(),
 					RunnerOptions:   runnerOptions,
 					WorkflowOptions: defaults + " --entrypoint=" + optionEntrypoint + " --init",
 				},

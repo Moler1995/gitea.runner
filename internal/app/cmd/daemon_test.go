@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"gitea.com/gitea/runner/act/common"
 	"gitea.com/gitea/runner/act/common/logging"
 	"gitea.com/gitea/runner/internal/pkg/config"
 	"gitea.com/gitea/runner/internal/pkg/lock"
@@ -212,6 +213,7 @@ func TestShouldRetryDeclare(t *testing.T) {
 		{connect.NewError(connect.CodeUnavailable, "certificate verification").WithCause(&tls.CertificateVerificationError{}), false},
 		{connect.NewError(connect.CodeUnavailable, "scheme mismatch").WithCause(http.ErrSchemeMismatch), false},
 		{connect.NewError(connect.CodeUnavailable, "TLS alert").WithCause(tls.AlertError(42)), false},
+		{connect.NewError(connect.CodeUnavailable, "redirect").WithCause(common.ErrCredentialRedirect), false},
 		{connect.NewError(connect.CodePermissionDenied, "forbidden"), false},
 		{connect.NewError(connect.CodeUnknown, "unregistered runner").WithRemote(), false},
 	} {

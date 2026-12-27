@@ -18,6 +18,7 @@ import (
 	"strings"
 	"time"
 
+	"gitea.com/gitea/runner/act/common"
 	"gitea.com/gitea/runner/act/common/logging"
 	actrunner "gitea.com/gitea/runner/act/runner"
 	"gitea.com/gitea/runner/internal/app/poll"
@@ -308,7 +309,7 @@ func initLogging(cfg *config.Config) {
 var declareRetryDelay = 30 * time.Second
 
 func shouldRetryDeclare(err error) bool {
-	if errors.As(err, new(*tls.CertificateVerificationError)) || errors.As(err, new(tls.AlertError)) || errors.Is(err, http.ErrSchemeMismatch) { // misconfigurations never heal
+	if errors.As(err, new(*tls.CertificateVerificationError)) || errors.As(err, new(tls.AlertError)) || errors.Is(err, http.ErrSchemeMismatch) || errors.Is(err, common.ErrCredentialRedirect) { // misconfigurations never heal
 		return false
 	}
 	switch connect.CodeOf(err) {

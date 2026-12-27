@@ -642,6 +642,9 @@ func (cr *containerReference) mergeContainerConfigs(ctx context.Context, config 
 	if err != nil {
 		return invalidRunnerOptions(err)
 	}
+	if flags.Changed("user") {
+		cr.input.DaemonSocket = "" // a user the runner enforces gets only the groups it names
+	}
 	runner := *copts
 	// For Gitea, checked here because the parse below is what would read those files
 	if err := applyWorkflowOptions(flags, &runner, cr.input.WorkflowOptions, hostConfig.Privileged, logger); err != nil {
@@ -751,7 +754,7 @@ func (cr *containerReference) create(capAdd, capDrop []string) common.Executor {
 		}
 
 		mounts := make([]mount.Mount, 0)
-		for mountSource, mountTarget := range input.Mounts {
+		for mountTarget, mountSource := range input.Mounts {
 			mounts = append(mounts, mount.Mount{
 				Type:   mount.TypeVolume,
 				Source: mountSource,
@@ -784,6 +787,7 @@ func (cr *containerReference) create(capAdd, capDrop []string) common.Executor {
 		if err := cr.mergeContainerConfigs(ctx, config, hostConfig); err != nil {
 			return err
 		}
+		hostConfig.GroupAdd = append(hostConfig.GroupAdd, socketGroup(input.DaemonSocket)...)
 
 		if len(input.Entrypoint) != 0 {
 			config.Entrypoint = input.Entrypoint

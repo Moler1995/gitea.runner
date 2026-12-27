@@ -5,7 +5,7 @@ jobs:
   test:
     runs-on: ubuntu-latest
     steps:
-      - run: printf 'workspace=from-host-step\n' > workspace-marker
+      - run: printf 'workspace=from-host-step\n' > workspace-marker && touch "$RUNNER_TEMP/from-job"
       - uses: docker://node:24-bookworm-slim
         with:
           somekey: somevalue
@@ -21,6 +21,6 @@ jobs:
         uses: docker://node:24-bookworm-slim
         with:
           entrypoint: /bin/sh
-          args: -c 'uname -a && cat "$GITHUB_WORKSPACE/workspace-marker" >> "$GITHUB_OUTPUT"'
-      - run: test '${{ steps.workspace.outputs.workspace }}' = 'from-host-step'
+          args: -c 'uname -a && cat "$GITHUB_WORKSPACE/workspace-marker" >> "$GITHUB_OUTPUT" && mv "$RUNNER_TEMP/from-job" "$RUNNER_TEMP/from-action"'
+      - run: test '${{ steps.workspace.outputs.workspace }}' = 'from-host-step' && test -f "$RUNNER_TEMP/from-action"
 

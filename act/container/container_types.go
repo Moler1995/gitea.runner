@@ -50,7 +50,8 @@ type NewContainerInput struct {
 	WorkingDir      string
 	Env             []string
 	Binds           []string
-	Mounts          map[string]string
+	Mounts          map[string]string // container path to volume name
+	DaemonSocket    string            // the container joins its group
 	Name            string
 	Stdout          io.Writer
 	Stderr          io.Writer
