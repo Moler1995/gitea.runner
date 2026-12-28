@@ -8,7 +8,7 @@ require (
 	connectrpc.com/connect/v2 v2.2.0
 	gitea.dev/actionslib v1.8.0
 	github.com/bmatcuk/doublestar/v4 v4.10.7
-	github.com/coder/websocket v1.8.16
+	github.com/coder/websocket v1.8.17
 	github.com/containerd/errdefs v1.0.0
 	github.com/creack/pty v1.1.24
 	github.com/distribution/reference v0.6.0
