@@ -22,14 +22,15 @@ var ErrLocked = errors.New("runner file is already locked by another process")
 // kill, so a crashed runner never leaves a stale lock behind.
 //
 // If another process already holds the lock, it returns ErrLocked.
-func TryLock(runnerFile string) (func() error, error) {
+func TryLock(runnerFile string) (func() error, error) { return tryLockFile(runnerFile, false) }
+
+func TryRLock(runnerFile string) (func() error, error) { return tryLockFile(runnerFile, true) }
+
+func tryLockFile(runnerFile string, shared bool) (func() error, error) {
 	path := runnerFile + ".lock"
-	release, err := tryLock(path)
-	if errors.Is(err, ErrLocked) {
-		return nil, ErrLocked
-	}
-	if err != nil {
+	release, err := tryLock(path, shared)
+	if err != nil && !errors.Is(err, ErrLocked) {
 		return nil, fmt.Errorf("lock %q: %w", path, err)
 	}
-	return release, nil
+	return release, err
 }

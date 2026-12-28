@@ -18,6 +18,7 @@ import (
 	"io"
 	maps0 "maps"
 	"os"
+	"path"
 	"path/filepath"
 	"regexp"
 	"runtime"
@@ -29,6 +30,7 @@ import (
 	"time"
 
 	"gitea.com/gitea/runner/act/common"
+	"gitea.com/gitea/runner/act/common/git"
 	"gitea.com/gitea/runner/act/common/logging"
 	"gitea.com/gitea/runner/act/container"
 	"gitea.com/gitea/runner/act/ghcontext"
@@ -69,7 +71,7 @@ type RunContext struct {
 	runsOn              []string
 	containerSpec       model.ContainerSpec // container:, resolved once with platformImage
 	containerEnv        yaml.Node           // container.env of the kept containerSpec, decoded once the job env resolves
-	defaultEnv          map[string]string   // ImageOS and the runner CA's NODE_EXTRA_CA_CERTS, beneath any env the job sets
+	defaultEnv          map[string]string   // ImageOS and the runner CA for Node.js and git, beneath any env the job sets
 	JobName             string
 	ActionPath          string
 	Parent              *RunContext
@@ -347,6 +349,9 @@ func (rc *RunContext) runnerEnv(ctx context.Context) []string {
 	ext := container.LinuxContainerEnvironmentExtensions{}
 	runnerContext := ext.GetRunnerContext(ctx)
 	runnerContext["tool_cache"] = rc.toolCache(container.DefaultToolCache)
+	if hostEnv, ok := rc.JobContainer.(*container.HostEnvironment); ok {
+		runnerContext["temp"] = hostEnv.TmpDir
+	}
 
 	env := make([]string, 0, len(runnerContext))
 	for key, value := range runnerContext {
@@ -356,7 +361,7 @@ func (rc *RunContext) runnerEnv(ctx context.Context) []string {
 	return env
 }
 
-// splitVolumes routes volume specs into binds and a source:target mount map, and returns the
+// splitVolumes routes volume specs into binds and a target:source mount map, and returns the
 // container paths they mount onto. Only a plain source:target volume fits the map, everything
 // else (anonymous volumes, host binds, mount options) stays a bind.
 func splitVolumes(specs []string) ([]string, map[string]string, map[string]bool) {
@@ -371,13 +376,10 @@ func splitVolumes(specs []string) ([]string, map[string]string, map[string]bool)
 			continue
 		}
 		targets[parsed.Target] = true
-		switch {
-		case parsed.Type != mount.TypeVolume || parsed.Source == "" || parsed.ReadOnly:
+		if parsed.Type != mount.TypeVolume || parsed.Source == "" || parsed.ReadOnly {
 			binds = append(binds, spec)
-		case mounts[parsed.Source] == "":
-			mounts[parsed.Source] = parsed.Target
-		case mounts[parsed.Source] != parsed.Target: // a repeat of the same mount is dropped
-			binds = append(binds, spec)
+		} else {
+			mounts[parsed.Target] = parsed.Source
 		}
 	}
 	return binds, mounts, targets
@@ -393,7 +395,7 @@ func (rc *RunContext) GetBindsAndMounts(ctx context.Context) ([]string, map[stri
 	}
 	if rc.Config.SharedToolCache {
 		if toolCache := rc.toolCache(container.DefaultToolCache); !claimed[toolCache] {
-			mounts[rc.toolCacheVolume()] = toolCache
+			mounts[toolCache] = rc.toolCacheVolume()
 		}
 	}
 	if hostEnv, ok := rc.JobContainer.(*container.HostEnvironment); ok {
@@ -403,7 +405,8 @@ func (rc *RunContext) GetBindsAndMounts(ctx context.Context) ([]string, map[stri
 
 	name := rc.jobContainerName()
 	ext := container.LinuxContainerEnvironmentExtensions{}
-	mounts[name+"-env"] = ext.GetActPath() // runner-internal, never overridable
+	mounts[ext.GetActPath()] = name + "-env" // runner-internal, never overridable
+	mounts[path.Dir(container.RunnerTemp)] = name + "-env"
 
 	taskWorkspace := ""
 	if workdir := ext.ToContainerPath(rc.Config.Workdir); !claimed[workdir] {
@@ -425,7 +428,7 @@ func (rc *RunContext) GetBindsAndMounts(ctx context.Context) ([]string, map[stri
 			}
 			binds = append(binds, fmt.Sprintf("%s:%s%s", source, target, bindModifiers))
 		} else {
-			mounts[name] = target
+			mounts[target] = name
 		}
 	}
 
@@ -440,14 +443,11 @@ func (rc *RunContext) startHostEnvironment() common.Executor {
 		miscpath := filepath.Join(cacheDir, hex.EncodeToString(randBytes))
 		rc.cleanUpJobContainer = func(_ctx context.Context) error { return os.RemoveAll(miscpath) }
 		actPath := filepath.Join(miscpath, "act")
-		if err := os.MkdirAll(actPath, 0o777); err != nil {
-			return err
-		}
 		path := filepath.Join(miscpath, "hostexecutor")
 		if err := os.MkdirAll(path, 0o777); err != nil {
 			return err
 		}
-		runnerTmp := filepath.Join(miscpath, "tmp")
+		runnerTmp := filepath.Join(actPath, "tmp") // Docker actions mount the act path
 		if err := os.MkdirAll(runnerTmp, 0o777); err != nil {
 			return err
 		}
@@ -678,6 +678,7 @@ func (rc *RunContext) startJobContainer() common.Executor {
 			Privileged:      rc.Config.Privileged,
 			UsernsMode:      rc.Config.UsernsMode,
 			Platform:        rc.Config.ContainerArchitecture,
+			DaemonSocket:    getDockerDaemonSocketMountPath(rc.containerDaemonSocket()),
 			RunnerOptions:   rc.Config.ContainerOptions,
 			WorkflowOptions: rc.containerSpec.Options,
 			AutoRemove:      true,
@@ -717,7 +718,7 @@ func (rc *RunContext) startJobContainer() common.Executor {
 			rc.JobContainer.Start(false),
 			func(context.Context) error { rc.taskWorkspace = taskWorkspace; return nil },
 			rc.captureJobContainerInfo(),
-			rc.copyWorkflowFiles(),
+			rc.copyWorkflowFiles(&container.FileEntry{Name: path.Base(container.RunnerTemp) + "/", Mode: 0o777}),
 			rc.waitForServiceContainers(),
 		)(ctx)
 	}
@@ -928,7 +929,7 @@ func (rc *RunContext) createJobVolumes(ctx context.Context, mounts map[string]st
 	}
 	name := rc.jobContainerName()
 	volumeNames := []string{name, name + "-env"}
-	if _, ok := mounts[name]; !ok { // the workspace is a bind mount, the env volume is always ours
+	if !slices.Contains(slices.Collect(maps0.Values(mounts)), name) { // the workspace is a bind mount, the env volume is always ours
 		volumeNames = volumeNames[1:]
 	}
 	return container.CreateJobVolumes(ctx, runnerUUID, volumeNames)
@@ -1223,7 +1224,7 @@ func (svc *serviceContainer) healthOutputSuffix() string {
 	return ": " + svc.info.HealthOutput
 }
 
-func (rc *RunContext) copyWorkflowFiles() common.Executor {
+func (rc *RunContext) copyWorkflowFiles(extra ...*container.FileEntry) common.Executor {
 	return func(ctx context.Context) error {
 		imageEnv := map[string]string{}
 		imageEnvErr := rc.JobContainer.UpdateFromImageEnv(&imageEnv)(ctx)
@@ -1231,45 +1232,40 @@ func (rc *RunContext) copyWorkflowFiles() common.Executor {
 		imageOS, set := imageEnv["ImageOS"]
 		if !set {
 			if !rc.kubernetes { // a pod reports its release through its startup probe
-				for _, osReleasePath := range []string{"/usr/lib/os-release", "/etc/os-release"} { // the archive skips symlinks, as /etc's is on Ubuntu
-					if osRelease, ok := readSingleFileFromContainerArchive(ctx, rc.JobContainer, osReleasePath, 64<<10); ok {
-						imageOS = container.ImageOSFromOSRelease(string(osRelease))
-						break
-					}
-				}
+				osRelease := readFirstContainerFile(ctx, rc.JobContainer, 64<<10, "/usr/lib/os-release", "/etc/os-release") // the archive skips symlinks, as /etc's is on Ubuntu
+				imageOS = container.ImageOSFromOSRelease(string(osRelease))
 			}
 			imageOS = cmp.Or(imageOS, imageOSFromImage(rc.platformImage))
 		}
 		if set || imageOS != "" {
 			rc.defaultEnv["ImageOS"] = imageOS
 		}
-		files := []*container.FileEntry{
+		files := append([]*container.FileEntry{
 			{Name: "workflow/event.json", Mode: 0o644, Body: rc.EventJSON},
 			{Name: "workflow/envs.txt", Mode: 0o666},
-		}
+		}, extra...)
 		if rc.Config.CAFile != "" {
 			ca, err := os.ReadFile(rc.Config.CAFile)
 			if err != nil {
 				return fmt.Errorf("read runner CA file: %w", err)
 			}
+			actPath := rc.JobContainer.GetActPath()
 			files = append(files, &container.FileEntry{Name: "ca.crt", Mode: 0o644, Body: string(ca)})
 			if imageEnvErr != nil {
 				return imageEnvErr
 			}
 			if _, set := imageEnv["NODE_EXTRA_CA_CERTS"]; !set {
-				rc.defaultEnv["NODE_EXTRA_CA_CERTS"] = rc.jobCAFile()
+				rc.defaultEnv["NODE_EXTRA_CA_CERTS"] = actPath + "/ca.crt"
+			}
+			if _, set := imageEnv["GIT_CONFIG_COUNT"]; !set && !rc.kubernetes { // a pod does not report its image's env
+				systemCAs := readFirstContainerFile(ctx, rc.JobContainer, 4<<20, "/etc/ssl/certs/ca-certificates.crt", "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem", "/etc/ssl/cert.pem")
+				files = append(files, &container.FileEntry{Name: "ca-bundle.crt", Mode: 0o644, Body: string(systemCAs) + "\n" + string(ca)})
+				runnerOS, _ := rc.JobContainer.GetRunnerContext(ctx)["os"].(string)
+				maps0.Copy(rc.defaultEnv, git.ConfigEnv(git.SSLConfig("http."+withHTTPS(strings.TrimRight(rc.Config.GitHubInstance, "/"))+"/.", "", "", actPath+"/ca-bundle.crt", runnerOS)...))
 			}
 		}
 		return rc.JobContainer.Copy(rc.JobContainer.GetActPath()+"/", files...)(ctx)
 	}
-}
-
-// jobCAFile is where copyWorkflowFiles puts the runner CA in the job, empty without one.
-func (rc *RunContext) jobCAFile() string {
-	if rc.Config.CAFile == "" {
-		return ""
-	}
-	return rc.JobContainer.GetActPath() + "/ca.crt"
 }
 
 // captureJobContainerInfo is a convenience: failing to describe the container must not

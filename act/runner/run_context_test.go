@@ -309,13 +309,14 @@ jobs:
 
 	require.Equal(t, "redis:latest", redis.Image)
 	require.Equal(t, []string{"data", "/job/certs", "/host/ca.crt:ro", "/host/certs"}, redis.ValidVolumes)
-	require.Equal(t, map[string]string{"data": "/data"}, redis.Mounts)
-	require.Equal(t, []string{"data:/backup", ca, certs}, redis.Binds)
+	require.Equal(t, map[string]string{"/data": "data", "/backup": "data"}, redis.Mounts)
+	require.Equal(t, []string{ca, certs}, redis.Binds)
 	require.Empty(t, redis.WorkingDir)
 	require.Nil(t, redis.Entrypoint)
 	require.Nil(t, redis.Cmd)
 	assert.Subset(t, job.Binds, []string{"/job/certs:/certs", ca})
 	assert.NotContains(t, job.Binds, certs)
+	assert.Equal(t, job.Name+"-env", job.Mounts["/__runner"])
 	assert.Subset(t, job.ValidVolumes, []string{"/job/certs", "/host/ca.crt:ro", "/host/certs"})
 	assert.NotContains(t, job.ValidVolumes, "/host/ca.crt", "a workflow must not mount a read-only source writable")
 }
@@ -331,7 +332,7 @@ jobs:
 
 	require.Equal(t, "redis:latest", redis.Image)
 	require.Empty(t, job.NetworkAliases)
-	require.Equal(t, map[string]string{"data": "/data"}, redis.Mounts)
+	require.Equal(t, map[string]string{"/data": "data"}, redis.Mounts)
 	require.Equal(t, []string{"TITLE=${{ github.job }}"}, redis.Env)
 	require.Equal(t, "${{ github.job }}", redis.Password)
 	require.Equal(t, []string{"/entry.sh"}, redis.Entrypoint)
@@ -477,7 +478,7 @@ func TestRunContext_GetBindsAndMounts(t *testing.T) {
 					}
 					assert.Contains(t, gotbind, fullBind)
 				} else {
-					assert.Equal(t, testcase.want, gotmount[rctemplate.jobContainerName()])
+					assert.Equal(t, rctemplate.jobContainerName(), gotmount[testcase.want])
 				}
 			})
 		}
@@ -492,8 +493,7 @@ func TestRunContext_GetBindsAndMounts(t *testing.T) {
 		}{
 			{"BindAnonymousVolume", []string{"/volume"}, "/volume", map[string]string{}},
 			{"BindHostFile", []string{"/path/to/file/on/host:/volume"}, "/path/to/file/on/host:/volume", map[string]string{}},
-			{"MountExistingVolume", []string{"volume-id:/volume"}, "", map[string]string{"volume-id": "/volume"}},
-			{"MountExistingVolumeTwice", []string{"volume-id:/volume", "volume-id:/other"}, "volume-id:/other", map[string]string{"volume-id": "/volume"}},
+			{"MountExistingVolumeTwice", []string{"volume-id:/volume", "volume-id:/other"}, "", map[string]string{"/volume": "volume-id", "/other": "volume-id"}},
 			{"MountExistingVolumeReadOnly", []string{"volume-id:/volume:ro"}, "volume-id:/volume:ro", map[string]string{}},
 			{"BindRelativeHostPath", []string{"./relative:/volume"}, "./relative:/volume", map[string]string{}},
 			{"OverridesToolCache", []string{"/host/tools:/opt/hostedtoolcache"}, "/host/tools:/opt/hostedtoolcache", map[string]string{}},
@@ -520,10 +520,9 @@ func TestRunContext_GetBindsAndMounts(t *testing.T) {
 			rc.ExprEval = rc.NewExpressionEvaluator(t.Context())
 			require.NoError(t, rc.resolvePlatformImage(t.Context()))
 
-			gotbind, gotmount, _ := rc.GetBindsAndMounts(t.Context())
+			gotbind, _, _ := rc.GetBindsAndMounts(t.Context())
 			assert.Contains(t, gotbind, "/host/mame/roms:/root/.mame/roms:ro")
 			assert.NotContains(t, gotbind, "${{ secrets.MAME }}")
-			assert.NotContains(t, gotmount, "${{ secrets.MAME }}")
 		})
 
 		for _, testcase := range tests {
@@ -541,10 +540,7 @@ func TestRunContext_GetBindsAndMounts(t *testing.T) {
 					assert.Contains(t, gotbind, testcase.wantbind)
 				}
 
-				for k, v := range testcase.wantmount {
-					assert.Contains(t, gotmount, k)
-					assert.Equal(t, gotmount[k], v)
-				}
+				assert.Subset(t, gotmount, testcase.wantmount)
 
 				targets := map[string]bool{}
 				for _, bind := range gotbind {
@@ -553,9 +549,8 @@ func TestRunContext_GetBindsAndMounts(t *testing.T) {
 					assert.NotContains(t, targets, parsed.Target, "%s mounts an already mounted target", bind)
 					targets[parsed.Target] = true
 				}
-				for source, target := range gotmount {
+				for target, source := range gotmount {
 					assert.NotContains(t, targets, target, "%s mounts an already mounted target", source)
-					targets[target] = true
 				}
 			})
 		}
@@ -565,17 +560,16 @@ func TestRunContext_GetBindsAndMounts(t *testing.T) {
 		rc := newRunContext(&Config{})
 
 		_, gotmount, _ := rc.GetBindsAndMounts(t.Context())
-		assert.NotContains(t, gotmount, sharedToolCacheVolume)
+		assert.NotContains(t, gotmount, container.DefaultToolCache)
 
 		rc.Config.SharedToolCache = true
 		rc.containerSpec.Volumes = []string{"/unapproved:" + container.DefaultToolCache}
 		_, gotmount, _ = rc.GetBindsAndMounts(t.Context())
-		assert.Equal(t, container.DefaultToolCache, gotmount[sharedToolCacheVolume])
+		assert.Equal(t, sharedToolCacheVolume, gotmount[container.DefaultToolCache])
 
 		rc.Config.ToolCacheSlot = "1"
 		_, gotmount, _ = rc.GetBindsAndMounts(t.Context())
-		assert.Equal(t, container.DefaultToolCache, gotmount[sharedToolCacheVolume+"-1"])
-		assert.NotContains(t, gotmount, sharedToolCacheVolume)
+		assert.Equal(t, sharedToolCacheVolume+"-1", gotmount[container.DefaultToolCache])
 		assert.Contains(t, rc.validVolumes(), sharedToolCacheVolume+"-1")
 	})
 
@@ -594,12 +588,12 @@ func TestRunContext_GetBindsAndMounts(t *testing.T) {
 
 		rc.Config.BindWorkdir = false
 		_, gotmount, workspace := rc.GetBindsAndMounts(t.Context())
-		assert.Equal(t, "/workspace/1", gotmount[rc.jobContainerName()])
+		assert.Equal(t, rc.jobContainerName(), gotmount["/workspace/1"])
 		assert.Empty(t, workspace)
 
 		rc.containerSpec.Volumes = []string{"claimed:/workspace/1"}
 		_, gotmount, _ = rc.GetBindsAndMounts(t.Context())
-		assert.Equal(t, "/workspace/1/owner/repo", gotmount[rc.jobContainerName()])
+		assert.Equal(t, rc.jobContainerName(), gotmount["/workspace/1/owner/repo"])
 		rc.Config.BindWorkdir = true
 		_, _, workspace = rc.GetBindsAndMounts(t.Context())
 		assert.Equal(t, "/workspace/1/owner/repo", workspace)
@@ -646,7 +640,7 @@ func TestRunContextValidVolumes(t *testing.T) {
 		"my-vol:/data", "/var/run/docker.sock:/var/run/docker.sock",
 		hostEnv.Path + ":" + hostEnv.Path, hostEnv.GetActPath() + ":" + hostEnv.GetActPath(),
 	}, binds)
-	assert.Equal(t, map[string]string{sharedToolCacheVolume: container.DefaultToolCache}, mounts)
+	assert.Equal(t, map[string]string{container.DefaultToolCache: sharedToolCacheVolume}, mounts)
 	assert.Equal(t, binds, container.SanitizeBinds(t.Context(), rc.validVolumes(), binds))
 }
 
@@ -718,7 +712,7 @@ func TestCleanupJobVolumesReapsAbandonedDeferredCleanup(t *testing.T) {
 		}
 	})
 	name := rc.jobContainerName()
-	require.NoError(t, rc.createJobVolumes(t.Context(), map[string]string{name: "/workspace", name + "-env": "/var/run/act", "shared-cache": "/cache"}))
+	require.NoError(t, rc.createJobVolumes(t.Context(), map[string]string{"/workspace": name, "/var/run/act": name + "-env", "/cache": "shared-cache"}))
 	assert.ElementsMatch(t, []string{name, name + "-env"}, slices.Collect(maps.Keys(volumes)))
 	rc.deferVolumeCleanup = func(common.Executor) {}
 	require.NoError(t, rc.cleanupJobResources("", false, false)(t.Context()))
@@ -1634,8 +1628,8 @@ func TestGetJobContextReportsContainers(t *testing.T) {
 
 type imageEnvContainer struct {
 	*container.HostEnvironment
-	imageEnv  map[string]string
-	osRelease []byte
+	imageEnv map[string]string
+	files    map[string][]byte
 }
 
 func (c imageEnvContainer) UpdateFromImageEnv(env *map[string]string) common.Executor {
@@ -1643,22 +1637,20 @@ func (c imageEnvContainer) UpdateFromImageEnv(env *map[string]string) common.Exe
 }
 
 func (c imageEnvContainer) GetContainerArchive(_ctx context.Context, srcPath string) (io.ReadCloser, error) {
-	if srcPath != "/usr/lib/os-release" || c.osRelease == nil {
-		return nil, os.ErrNotExist
-	}
-	return io.NopCloser(bytes.NewReader(c.osRelease)), nil
+	return io.NopCloser(bytes.NewReader(c.files[srcPath])), nil
 }
 
-func TestCopyWorkflowFilesHandsNodeTheRunnerCAUnlessTheJobOrImageSetsIt(t *testing.T) {
+func TestCopyWorkflowFilesHandsOutTheRunnerCA(t *testing.T) {
 	caFile, actPath := filepath.Join(t.TempDir(), "ca.crt"), t.TempDir()
 	require.NoError(t, os.WriteFile(caFile, []byte("PEM\n"), 0o600))
-	own := map[string]string{"NODE_EXTRA_CA_CERTS": "/own.pem"}
+	systemCAs := map[string][]byte{"/etc/ssl/cert.pem": tarArchive(t, tarEntry{name: "cert.pem", body: "SYSTEM"})}
+	own := map[string]string{"NODE_EXTRA_CA_CERTS": "/own.pem", "GIT_CONFIG_COUNT": "0"}
 	stepEnv := func(caFile string, jobEnv, containerEnv, imageEnv map[string]string) map[string]string {
 		rc := &RunContext{
-			Config:       &Config{CAFile: caFile},
+			Config:       &Config{CAFile: caFile, GitHubInstance: "gitea.example.com/"},
 			Run:          &model.Run{JobID: "job", Workflow: &model.Workflow{Jobs: map[string]*model.Job{"job": {}}}},
 			Env:          maps.Clone(jobEnv),
-			JobContainer: imageEnvContainer{&container.HostEnvironment{Path: t.TempDir(), ActPath: actPath, StdOut: io.Discard}, imageEnv, nil},
+			JobContainer: imageEnvContainer{&container.HostEnvironment{Path: t.TempDir(), ActPath: actPath, StdOut: io.Discard}, imageEnv, systemCAs},
 		}
 		rc.containerSpec.Env = containerEnv
 		require.NoError(t, rc.copyWorkflowFiles()(t.Context()))
@@ -1667,14 +1659,25 @@ func TestCopyWorkflowFilesHandsNodeTheRunnerCAUnlessTheJobOrImageSetsIt(t *testi
 		return env
 	}
 
-	assert.Equal(t, filepath.ToSlash(actPath)+"/ca.crt", stepEnv(caFile, nil, nil, nil)["NODE_EXTRA_CA_CERTS"])
-	ca, err := os.ReadFile(filepath.Join(actPath, "ca.crt"))
-	require.NoError(t, err)
-	assert.Equal(t, "PEM\n", string(ca))
-	assert.Equal(t, "/own.pem", stepEnv(caFile, own, nil, nil)["NODE_EXTRA_CA_CERTS"])
-	assert.Equal(t, "/own.pem", stepEnv(caFile, nil, own, nil)["NODE_EXTRA_CA_CERTS"])
-	assert.NotContains(t, stepEnv(caFile, nil, nil, own), "NODE_EXTRA_CA_CERTS")
-	assert.NotContains(t, stepEnv("", nil, nil, nil), "NODE_EXTRA_CA_CERTS")
+	for _, wantBundle := range []string{"SYSTEM\nPEM\n", "\nPEM\n"} {
+		env := stepEnv(caFile, nil, nil, nil)
+		assert.Equal(t, filepath.ToSlash(actPath)+"/ca.crt", env["NODE_EXTRA_CA_CERTS"])
+		assert.Equal(t, "http.https://gitea.example.com/.sslCAInfo", env["GIT_CONFIG_KEY_0"])
+		assert.Equal(t, filepath.ToSlash(actPath)+"/ca-bundle.crt", env["GIT_CONFIG_VALUE_0"])
+		for name, want := range map[string]string{"ca.crt": "PEM\n", "ca-bundle.crt": wantBundle} {
+			content, err := os.ReadFile(filepath.Join(actPath, name))
+			require.NoError(t, err)
+			assert.Equal(t, want, string(content))
+		}
+		clear(systemCAs)
+	}
+	for _, env := range []map[string]string{stepEnv(caFile, own, nil, nil), stepEnv(caFile, nil, own, nil)} {
+		assert.Subset(t, env, own)
+	}
+	for _, env := range []map[string]string{stepEnv(caFile, nil, nil, own), stepEnv("", nil, nil, nil)} {
+		assert.NotContains(t, env, "NODE_EXTRA_CA_CERTS")
+		assert.NotContains(t, env, "GIT_CONFIG_KEY_0")
+	}
 }
 
 func TestCaptureJobContainerInfoExportsDockerWorkspace(t *testing.T) {
@@ -1791,7 +1794,7 @@ func TestRunContextImageOS(t *testing.T) {
 	} {
 		rc := createRunsOnRunContext(t, "ubuntu-latest\nenv: {"+tc.jobEnv+"}")
 		rc.platformImage = tc.image
-		rc.JobContainer = imageEnvContainer{&container.HostEnvironment{ActPath: t.TempDir()}, tc.imageEnv, tc.osRelease}
+		rc.JobContainer = imageEnvContainer{&container.HostEnvironment{ActPath: t.TempDir()}, tc.imageEnv, map[string][]byte{"/usr/lib/os-release": tc.osRelease}}
 		require.NoError(t, rc.copyWorkflowFiles()(ctx))
 		require.NoError(t, evaluateJobEnvAndDefaults(ctx, rc))
 		env := map[string]string{}

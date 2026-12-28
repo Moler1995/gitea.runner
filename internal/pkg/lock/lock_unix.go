@@ -13,14 +13,18 @@ import (
 )
 
 // tryLock opens (creating if needed) the lock file and takes a non-blocking
-// exclusive flock on it. The returned release closes the file, which drops the
+// flock on it. The returned release closes the file, which drops the
 // lock; the kernel also drops it when the process exits.
-func tryLock(path string) (func() error, error) {
+func tryLock(path string, shared bool) (func() error, error) {
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
 		return nil, err
 	}
-	if err := unix.Flock(int(f.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
+	mode := unix.LOCK_EX
+	if shared {
+		mode = unix.LOCK_SH
+	}
+	if err := unix.Flock(int(f.Fd()), mode|unix.LOCK_NB); err != nil {
 		_ = f.Close()
 		if errors.Is(err, unix.EWOULDBLOCK) || errors.Is(err, unix.EAGAIN) {
 			return nil, ErrLocked

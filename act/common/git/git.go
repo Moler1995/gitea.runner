@@ -48,14 +48,22 @@ var (
 	ErrShortRef = errors.New("short SHA references are not supported")
 )
 
-// AcquireCloneLock serializes access to dir across runner processes, or within this one where no lock file can be created. Readers of dir must hold it too.
+// AcquireCloneLock serializes access to dir across runner processes, or within this one where no lock file can be created. Readers of dir need at least AcquireCloneReadLock.
 func AcquireCloneLock(ctx context.Context, dir string) (func(), error) {
+	return acquireCloneLock(ctx, dir, lock.TryLock)
+}
+
+func AcquireCloneReadLock(ctx context.Context, dir string) (func(), error) {
+	return acquireCloneLock(ctx, dir, lock.TryRLock)
+}
+
+func acquireCloneLock(ctx context.Context, dir string, tryLock func(string) (func() error, error)) (func(), error) {
 	dir = filepath.Clean(dir)
 	if err := os.MkdirAll(filepath.Dir(dir), 0o755); err != nil {
 		return nil, err
 	}
 	for ctx.Err() == nil {
-		release, err := lock.TryLock(dir)
+		release, err := tryLock(dir)
 		if err == nil {
 			return func() { _ = release() }, nil
 		}

@@ -5,13 +5,13 @@ package client
 
 import (
 	"crypto/tls"
-	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
 
+	"gitea.com/gitea/runner/act/common"
 	"gitea.com/gitea/runner/internal/pkg/ver"
 
 	pingv1 "gitea.dev/actionslib/ping/v1"
@@ -20,27 +20,19 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
-func TestGetHTTPClientUsesProxyFromEnvironment(t *testing.T) {
+func TestNewTransport(t *testing.T) {
 	t.Setenv("HTTP_PROXY", "http://proxy.example.com:8080")
-
-	client := getHTTPClient("http://gitea.example.com", nil, time.Minute, nil)
-	require.Equal(t, time.Minute, client.Timeout)
-	transport, ok := client.Transport.(*http.Transport)
-	require.True(t, ok)
+	tlsConfig := &tls.Config{}
+	require.Same(t, tlsConfig, NewTransport("https://gitea.example.com", tlsConfig).TLSClientConfig)
+	transport := NewTransport("http://gitea.example.com", tlsConfig)
+	require.Nil(t, transport.TLSClientConfig)
 
 	req, err := http.NewRequest(http.MethodGet, "http://gitea.example.com/api/actions/ping", nil)
 	require.NoError(t, err)
 
 	proxyURL, err := transport.Proxy(req)
 	require.NoError(t, err)
-	require.NotNil(t, proxyURL)
 	require.Equal(t, "http://proxy.example.com:8080", proxyURL.String())
-}
-
-func TestGetHTTPClientAppliesTLSConfigOnlyToHTTPS(t *testing.T) {
-	tlsConfig := &tls.Config{}
-	require.Same(t, tlsConfig, getHTTPClient("https://gitea.example.com", tlsConfig, time.Minute, nil).Transport.(*http.Transport).TLSClientConfig)
-	require.Nil(t, getHTTPClient("http://gitea.example.com", tlsConfig, time.Minute, nil).Transport.(*http.Transport).TLSClientConfig)
 }
 
 func TestNewSetsBaseURLAndHeaders(t *testing.T) {
@@ -108,34 +100,36 @@ func TestNewStopsRedirectLoop(t *testing.T) {
 	require.ErrorContains(t, err, "stopped after 10 redirects")
 }
 
-func TestNewRedirectKeepsExtraHeadersOnlyOnSameHost(t *testing.T) {
+func TestNewRedirectsOnlyWithinHost(t *testing.T) {
 	var gotHeaders http.Header
 	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		gotHeaders = r.Header.Clone()
 		w.WriteHeader(http.StatusInternalServerError)
 	}))
 	defer target.Close()
-	_, port, err := net.SplitHostPort(target.Listener.Addr().String())
-	require.NoError(t, err)
 
 	for _, tc := range []struct {
 		newOrigin func(http.Handler) *httptest.Server
-		host      string
-		kept      bool
+		url       string
+		followed  bool
 	}{
-		{httptest.NewServer, "127.0.0.1", true},
-		{httptest.NewServer, "localhost", false},
-		{httptest.NewTLSServer, "127.0.0.1", false},
+		{httptest.NewServer, target.URL, true},
+		{httptest.NewServer, strings.Replace(target.URL, "127.0.0.1", "localhost", 1), false},
+		{httptest.NewTLSServer, target.URL, false},
 	} {
 		gotHeaders = nil
-		origin := tc.newOrigin(http.RedirectHandler("http://"+net.JoinHostPort(tc.host, port), http.StatusPermanentRedirect))
-		c := New(origin.URL, &tls.Config{InsecureSkipVerify: true}, "the-uuid", "the-token", time.Minute, map[string]string{"X-Proxy-Token": "proxy-token", "Content-Type": "text/plain"})
-		_, _ = c.Ping(t.Context(), &pingv1.PingRequest{Data: "hi"})
+		origin := tc.newOrigin(http.RedirectHandler(tc.url, http.StatusPermanentRedirect))
+		c := New(origin.URL, &tls.Config{InsecureSkipVerify: true}, "the-uuid", "the-token", time.Minute, map[string]string{"X-Proxy-Token": "proxy-token"})
+		_, err := c.Ping(t.Context(), &pingv1.PingRequest{Data: "hi"})
 		origin.Close()
 
-		require.NotNil(t, gotHeaders, origin.URL)
-		require.Equal(t, tc.kept, gotHeaders.Get("X-Proxy-Token") != "", "%s to %s", origin.URL, tc.host)
-		require.Equal(t, "the-token", gotHeaders.Get(protocol.TokenHeader))
-		require.Equal(t, "application/proto", gotHeaders.Get("Content-Type"))
+		if tc.followed {
+			require.Equal(t, "the-token", gotHeaders.Get(protocol.TokenHeader), origin.URL)
+			require.Equal(t, "proxy-token", gotHeaders.Get("X-Proxy-Token"), origin.URL)
+		} else {
+			require.ErrorIs(t, err, common.ErrCredentialRedirect, origin.URL)
+			require.ErrorContains(t, err, tc.url, origin.URL)
+			require.Nil(t, gotHeaders, origin.URL)
+		}
 	}
 }

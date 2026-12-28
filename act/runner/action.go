@@ -99,7 +99,7 @@ func maybeCopyToActionDir(ctx context.Context, step actionStep, actionDir, actio
 		containerActionDirCopy += `/`
 	}
 
-	unlock, err := git.AcquireCloneLock(ctx, actionDir)
+	unlock, err := git.AcquireCloneReadLock(ctx, actionDir)
 	if err != nil {
 		return err
 	}
@@ -296,7 +296,7 @@ func execAsDocker(ctx context.Context, step actionStep, stage stepStage, inputs 
 			Stdout:     common.NewLineWriter(rawLogLine(ctx)),
 		}
 		if isRemote {
-			unlock, err := git.AcquireCloneLock(ctx, remote.actionDir) // held across the whole build, the daemon drains contextDir lazily
+			unlock, err := git.AcquireCloneReadLock(ctx, remote.actionDir) // held across the whole build, the daemon drains contextDir lazily
 			if err != nil {
 				return err
 			}
@@ -307,7 +307,7 @@ func execAsDocker(ctx context.Context, step actionStep, stage stepStage, inputs 
 			}
 			file.Close()
 		} else {
-			input.Dockerignore, _ = readSingleFileFromContainerArchive(ctx, rc.JobContainer, contextDir+"/.dockerignore", 1<<20)
+			input.Dockerignore = readFirstContainerFile(ctx, rc.JobContainer, 1<<20, contextDir+"/.dockerignore")
 			buildContext, err := rc.JobContainer.GetContainerArchive(ctx, contextDir+"/.")
 			if err != nil {
 				return err

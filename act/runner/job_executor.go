@@ -245,6 +245,7 @@ func newJobExecutor(info jobInfo, sf stepFactory, rc *RunContext) common.Executo
 
 	return common.Executor(func(ctx context.Context) error {
 		if err := info.startContainer()(ctx); err != nil {
+			reportStepError(ctx, rc, err)
 			rc.markFailed()
 			return err
 		}
@@ -524,7 +525,7 @@ func processStepSummary(ctx context.Context, rc *RunContext, summaryPath string)
 			}
 		}
 		if uploadCtx.Err() == nil {
-			upload.status, upload.err = uploadJobSummary(uploadCtx, &http.Client{Timeout: 5 * time.Second, Transport: transport}, url, runtimeToken, body)
+			upload.status, upload.err = uploadJobSummary(uploadCtx, &http.Client{Timeout: 5 * time.Second, Transport: transport, CheckRedirect: common.CheckCredentialRedirect}, url, runtimeToken, body)
 		}
 	}()
 }
@@ -629,8 +630,13 @@ func isTransientJobSummaryUploadFailure(status int, err error) bool {
 	return err != nil || status == http.StatusRequestTimeout || status == http.StatusTooManyRequests || status/100 == 5
 }
 
-func readSingleFileFromContainerArchive(ctx context.Context, env container.ExecutionsEnvironment, p string, maxBytes int64) ([]byte, bool) {
-	return readContainerFile(ctx, env, p, func() int64 { return maxBytes })
+func readFirstContainerFile(ctx context.Context, env container.ExecutionsEnvironment, maxBytes int64, paths ...string) []byte {
+	for _, p := range paths {
+		if body, ok := readContainerFile(ctx, env, p, func() int64 { return maxBytes }); ok {
+			return body
+		}
+	}
+	return nil
 }
 
 func readContainerFile(ctx context.Context, env container.ExecutionsEnvironment, p string, limit func() int64) ([]byte, bool) {
