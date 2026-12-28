@@ -10,7 +10,9 @@ on:
       - go.sum
       - .golangci.yml
       - Makefile
+      - scripts/test-windows*
       - .gitea/actions/go-setup/action.yml
+      - .gitea/actions/windows-vm/action.yml
       - .gitea/workflows/cache-seeder.yml
 
 jobs:
@@ -24,3 +26,24 @@ jobs:
         run: |
           make test GOTEST_FLAGS='-race -exec true'
           go test -tags e2e -exec true ./e2e/...
+
+  seed-windows:
+    runs-on: ubuntu-latest-kvm
+    env:
+      DOCKER_CONFIG: /tmp/docker-noauth # an empty config, so that pulls are anonymous rather than with the host's stale credentials
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: ./.gitea/actions/windows-vm
+        id: windows-vm
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version-file: go.mod
+          check-latest: true
+          cache: false
+      - name: prepare anonymous docker config
+        run: mkdir -p "$DOCKER_CONFIG" && echo '{}' > "$DOCKER_CONFIG/config.json"
+      - if: steps.windows-vm.outputs.cache-hit != 'true'
+        name: install windows
+        run: make test-windows
+        env:
+          WINDOWS_TEST_TIMEOUT: 45

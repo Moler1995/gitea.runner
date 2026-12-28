@@ -90,9 +90,13 @@ fi
 vm=(-e VERSION=2025 -e EDITION=core -e RAM_SIZE=8G -e DISK_SIZE=32G -e DISK_FMT=qcow2)
 fingerprint="$(printf '%s\n' "$image" "${vm[*]}" | cat - "$oem/install.bat" "$oem/test-windows-setup.ps1" | sha256sum | cut -d' ' -f1)" # what the installed disk depends on
 docker volume create "$volume" >/dev/null
+storage=(-v "$volume:/storage")
 cached=N
 if [ -n "$cache" ] && [ "$(cat "$cache/fingerprint" 2>/dev/null)" = "$fingerprint" ]; then
   cached=Y
+  if docker run --rm --volumes-from "$HOSTNAME" --entrypoint test "$image" -f "$cache/fingerprint" 2>/dev/null; then # in CI, a volume of the job container holds the cache
+    cached=mounted storage=(--volumes-from "$HOSTNAME" -e STORAGE="$cache/storage")
+  fi
   echo "==> Booting the cached Windows install"
 else
   echo "==> Installing Windows"
@@ -103,11 +107,11 @@ fi
 deadline=$((SECONDS + timeout * 60))
 boot() {
   name="gitea-runner-windows-test-${work##*.}-$1" # a new name ends the log and monitor loops of the previous VM
-  docker create --rm --name "$name" --privileged -v "$volume:/storage" "${vm[@]}" -e KVM="$kvm" -e CPU_CORES="$cores" -e CPU_FLAGS="$cpuFlags" -e DISK_CACHE=unsafe -e DISK_IO=threads \
+  docker create --rm --name "$name" --privileged "${storage[@]}" "${vm[@]}" -e KVM="$kvm" -e CPU_CORES="$cores" -e CPU_FLAGS="$cpuFlags" -e DISK_CACHE=unsafe -e DISK_IO=threads \
     --entrypoint timeout "$image" "$(((deadline - SECONDS) / 60 + 10))m" /usr/bin/tini -s /run/entry.sh >/dev/null # the timeout stops the VM even when this script is killed before its cleanup runs
   if [ "$cached" = Y ]; then
     docker cp "$cache/storage/." "$name:/storage"
-  else
+  elif [ "$cached" = N ]; then
     docker cp "$oem" "$name:/oem"
   fi
   docker cp "$shared" "$name:/shared"
@@ -173,8 +177,5 @@ if [ -f "$shared/save" ]; then
   docker cp "$helper:/storage" "$cache/storage"
   docker rm "$helper" >/dev/null
   echo "$fingerprint" > "$cache/fingerprint"
-  if [ -n "${GITHUB_OUTPUT:-}" ]; then
-    echo "save-cache=true" >> "$GITHUB_OUTPUT"
-  fi
 fi
 exit "$(tr -d '\r\n' < "$results/exitcode")"
