@@ -35,7 +35,7 @@ This uses the recommended Docker-in-Docker image, see [image flavours](../../REA
       # When using Docker Secrets, it's also possible to use
       # GITEA_RUNNER_REGISTRATION_TOKEN_FILE to pass the location.
       # The env var takes precedence.
-      # Needed only for the first start.
+      # Needed for the first start and to register again after the runner is deleted in Gitea.
       - GITEA_RUNNER_REGISTRATION_TOKEN=<registration token>
 ```
 
@@ -66,6 +66,6 @@ On AppArmor hosts such as Ubuntu and Debian, `security_opt` is needed for the da
       # When using Docker Secrets, it's also possible to use
       # GITEA_RUNNER_REGISTRATION_TOKEN_FILE to pass the location.
       # The env var takes precedence.
-      # Needed only for the first start.
+      # Needed for the first start and to register again after the runner is deleted in Gitea.
       - GITEA_RUNNER_REGISTRATION_TOKEN=<registration token>
 ```

@@ -50,8 +50,7 @@ cpu.out
 /.git/logs
 /.git/rr-cache
 /.env
-**/.runner
-/.runner.lock
+**/.runner*
 /config.yaml
 /Dockerfile
 .DS_Store
