@@ -1,0 +1,32 @@
+name: windows-vm
+description: Restore the Windows VM image, saved only by cache-seeder
+
+outputs:
+  cache-hit:
+    description: Whether cache-seeder can skip the install
+    value: ${{ steps.seed.outputs.cache-hit }}
+
+runs:
+  using: composite
+  steps:
+    - id: vm
+      shell: bash
+      run: |
+        echo "path=$(dirname "$PWD")/windows-vm" >> "$GITHUB_OUTPUT" # next to the checkout, on the volume the VM can mount
+        echo "key=windows-vm-$(grep '^WINDOWS_TEST_IMAGE' Makefile | cat - scripts/test-windows* | sha256sum | cut -c1-16)" >> "$GITHUB_OUTPUT"
+    - if: ${{ github.workflow == 'cache-seeder' }}
+      id: seed
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ steps.vm.outputs.path }}
+        key: ${{ steps.vm.outputs.key }}
+        lookup-only: true
+    - if: ${{ github.workflow != 'cache-seeder' }}
+      id: restore
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ steps.vm.outputs.path }}
+        key: ${{ steps.vm.outputs.key }}
+    - if: ${{ github.workflow == 'cache-seeder' || steps.restore.outputs.cache-hit == 'true' }}
+      shell: bash
+      run: echo "WINDOWS_TEST_CACHE=${{ steps.vm.outputs.path }}" >> "$GITHUB_ENV"
