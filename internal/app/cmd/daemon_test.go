@@ -152,31 +152,31 @@ func (*daemonTestService) UpdateLog(_ context.Context, req *runnerv1.UpdateLogRe
 	return &runnerv1.UpdateLogResponse{AckIndex: req.Index + int64(len(req.Rows))}, nil
 }
 
-func TestDaemonRetriesDeclareOutagesAndRemovesOnlyConsumedEphemeralRegistration(t *testing.T) {
+func TestDaemonRegistrationLifecycle(t *testing.T) {
 	defer func(delay time.Duration) { declareRetryDelay = delay }(declareRetryDelay)
 	declareRetryDelay = 0
-	dir := t.TempDir()
-	regFile := filepath.Join(dir, "registration.json")
-	configFile := filepath.Join(dir, "config.yaml")
-	require.NoError(t, os.WriteFile(configFile, []byte("runner:\n  file: "+regFile+"\n  idle_cleanup_interval: 0s\n  node_download: false\ncache:\n  enabled: false\n"), 0o600))
+	const active, rejected = "registration.json", "registration.json.rejected"
 
 	for _, tc := range []struct {
 		name                  string
 		ephemeral, beforeTask bool
 		declareErr, fetchErr  error
-		removed               bool
+		wantFile              string
 	}{
-		{"ephemeral failed task", true, false, nil, nil, true},
-		{"ephemeral interrupted before task", true, true, nil, nil, false},
-		{"persistent once", false, false, nil, nil, false},
-		{"ephemeral rejected on fetch", true, false, nil, errUnregisteredRunner, true},
-		{"ephemeral rejected on fetch with 401", true, false, nil, connect.NewError(connect.CodeUnauthenticated, "unregistered runner"), true},
-		{"ephemeral proxy 401 on fetch", true, false, nil, connect.NewError(connect.CodeUnauthenticated, "HTTP status 401 Unauthorized"), false},
-		{"ephemeral rejected on declare", true, false, errUnregisteredRunner, nil, true},
-		{"persistent rejected on declare", false, false, errUnregisteredRunner, nil, false},
-		{"ephemeral stopped during declare outage", true, true, connect.NewError(connect.CodeUnavailable, "bad gateway"), nil, false},
+		{"ephemeral failed task", true, false, nil, nil, ""},
+		{"ephemeral interrupted before task", true, true, nil, nil, active},
+		{"persistent once", false, false, nil, nil, active},
+		{"ephemeral rejected on fetch", true, false, nil, errUnregisteredRunner, rejected},
+		{"persistent rejected on fetch with 401", false, false, nil, connect.NewError(connect.CodeUnauthenticated, "unregistered runner"), rejected},
+		{"ephemeral proxy 401 on fetch", true, false, nil, connect.NewError(connect.CodeUnauthenticated, "HTTP status 401 Unauthorized"), active},
+		{"persistent rejected on declare", false, false, errUnregisteredRunner, nil, rejected},
+		{"ephemeral stopped during declare outage", true, true, connect.NewError(connect.CodeUnavailable, "bad gateway"), nil, active},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			regFile := filepath.Join(dir, active)
+			configFile := filepath.Join(dir, "config.yaml")
+			require.NoError(t, os.WriteFile(configFile, []byte("runner:\n  file: "+regFile+"\n  idle_cleanup_interval: 0s\n  node_download: false\ncache:\n  enabled: false\n"), 0o600))
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
 			service := &daemonTestService{declareErr: tc.declareErr, fetchErr: tc.fetchErr, beforeTask: tc.beforeTask, cancel: cancel}
@@ -194,10 +194,12 @@ func TestDaemonRetriesDeclareOutagesAndRemovesOnlyConsumedEphemeralRegistration(
 				require.Error(t, err)
 			}
 			require.Equal(t, int32(2), service.declareCalls.Load())
-			if tc.removed {
-				require.NoFileExists(t, regFile)
-			} else {
-				require.FileExists(t, regFile)
+			for _, name := range []string{active, rejected} {
+				if name == tc.wantFile {
+					require.FileExists(t, filepath.Join(dir, name))
+				} else {
+					require.NoFileExists(t, filepath.Join(dir, name))
+				}
 			}
 		})
 	}

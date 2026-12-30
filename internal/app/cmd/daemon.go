@@ -167,7 +167,7 @@ func runDaemon(ctx context.Context, daemArgs *daemonArgs, configFile *string) fu
 		case err != nil:
 			logging.WithError(err).Error("fail to invoke Declare")
 			if client.IsRegistrationRejected(err) {
-				removeEphemeralRegistration(reg, cfg.Runner.File)
+				setAsideRegistration(cfg.Runner.File)
 			}
 			return err
 		default:
@@ -219,7 +219,7 @@ func runDaemon(ctx context.Context, daemArgs *daemonArgs, configFile *string) fu
 		}
 
 		if poller.RegistrationRejected() {
-			removeEphemeralRegistration(reg, cfg.Runner.File)
+			setAsideRegistration(cfg.Runner.File)
 		}
 
 		if poller.Unregistered() {
@@ -238,6 +238,15 @@ func removeEphemeralRegistration(reg *config.Registration, file string) {
 		logging.Infof("removed the spent ephemeral registration %q", file)
 	} else if !os.IsNotExist(err) {
 		logging.WithError(err).Warn("failed to remove the spent ephemeral registration")
+	}
+}
+
+func setAsideRegistration(file string) {
+	rejected := file + ".rejected"
+	if err := os.Rename(file, rejected); err != nil { // TODO: delete instead once https://github.com/go-gitea/gitea/pull/41276 tells deleted runners apart
+		logging.WithError(err).Warn("failed to set the rejected registration aside")
+	} else {
+		logging.Warnf("Gitea rejected the registration, moved it to %q", rejected)
 	}
 }
 

@@ -2,8 +2,7 @@
 /gitea-runner.exe
 .env
 !/act/runner/testdata/secrets/.env
-.runner
-.runner.lock
+.runner*
 coverage.txt
 .tmp/
 /config.yaml
